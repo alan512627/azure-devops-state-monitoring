@@ -5,7 +5,7 @@
 | 文件版本 | 3.2 |
 | 初版日期 | 2026-07-28 |
 | 最後更新 | 2026-11-01 |
-| 最新腳本 | `C4143-DVScale-Dashboard.user.js`（v1.18.2，本分支待合併 `main`） |
+| 最新腳本 | `C4143-DVScale-Dashboard.user.js`（v1.18.3，本分支待合併 `main`） |
 | 最新腳本大小 | 208,132 bytes；SHA-256 `31F7BCB4FA81B5C53B73C478D605F99D8E54363BE6D8FE9E7977213AB05C8638` |
 | 執行環境 | Chrome + Tampermonkey，需已登入 Azure DevOps（azurecsi） |
 
@@ -1484,3 +1484,4 @@ Tampermonkey 會按設定的更新間隔讀取固定 URL，比較 `@version`，�
 - （v1.18.0）Bug List 拆成三個子分頁（`D.S.bugSub`：overview／phase1／phase2，記在 localStorage `dvdashBugSub`）。Phase 判斷：`D.bugPhase(bug)`，Tags 含 `D.BUG_PHASE2_TAG`（`C4143_Scale_Phase2`，以 `D.tagTokens` 正規化比對）為 Phase 2，其餘 Phase 1；`D.bugPhaseSummary` 分組。Overview（`D.bugListOverview`）：卡片（Total／Phase 1／Phase 2／各 Phase Open）、Phase 1 vs Phase 2 vs Total 對照表（Bugs、Open、有／無 Parent Case、各 State、各 Severity）、兩個 Phase 的 State 圓餅圖。Phase 子分頁沿用原 Bug List 畫面，只列該 Phase 的 Bug；匯出檔名含 `Phase-1-`／`Phase-2-`。測試：`tests/bug-phase.test.cjs`。
 - （v1.18.1）Bug List 的標題列（Bug List、Source query、Reload bugs）、子分頁與卡片放進 `panel-sticky bug-sticky`，固定在頂部列下方，只有下面的圖表與表格捲動（與 Phase 分頁相同機制；視窗高度 ≤ 700px 或寬度 ≤ 980px 時不固定）。
 - （v1.18.2）Phase 1／Phase 2 的 Test item × Rack outcome matrix 工具列新增 `Download CSV`／`Download Excel`（`D.exportOutcomeMatrixCsv`／`D.exportOutcomeMatrixExcel`，資料由 `D.outcomeMatrixExportTable`）。依畫面當下的分組、排序、篩選順序匯出（收合的分類也包含）；欄位：#、Category、Log reviewer（依該 Phase）、Test item、各 Rack outcome、各 Rack Case ID（Excel 為超連結）、Passed／Failed／Blocked／NA／Active／No Case、Done。Excel 另有 Rack totals、Summary 工作表。檔名 `…-Phase-1-Test-Item-Matrix-YYYYMMDD`。
+- （v1.18.3）Phase 1／Phase 2 Bug Links 的測項 × Rack 表新增 `Download CSV`／`Download Excel`（`D.exportBugLinksCsv`／`D.exportBugLinksExcel`，資料由 `D.bugLinksExportTables`）。依目前篩選（含 Bug 聚焦）與畫面順序匯出：#、Category、Log reviewer、Test item，每個 Rack 的 outcome、Case ID（Excel 超連結）、Bugs（`#id C★`／`#id R`，不符規則加 `(should be Child/Related)`）、check（Failed without bug／link 問題／OK），最後為 Failed without bug 的 Rack 與 link 問題數。Excel 另有 Bugs（每個 Bug 的 Child Case、Expected、各 Case link、Check）、Per Rack、Summary 工作表。檔名 `…-Phase-1-Bug-Links-YYYYMMDD`。
