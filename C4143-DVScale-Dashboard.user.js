@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         C4143 DV-Scale Rack Test Status Dashboard
 // @namespace    local.ado.dvscale.dashboard
-// @version      1.18.1
+// @version      1.18.2
 // @description  Adds Bug List and MSFT-Misc Portal tabs next to the Phase tabs; uses five fixed Execute Test Point outcomes (queried by Test Case ID across all plans, rates over all Cases) by Rack, distinct colors, compact metrics, and staged background supplemental loading.
 // @homepageURL  https://github.com/alan512627/azure-devops-state-monitoring
 // @supportURL   https://github.com/alan512627/azure-devops-state-monitoring/issues
@@ -2965,6 +2965,39 @@
     else sorted.sort(byTitle);
     return sorted;
   };
+  // Test item × Rack matrix export: the rows as shown (filter, sort and grouping applied; collapsed groups included).
+  D.outcomeMatrixExportTable = function (rowsInOrder, racks, phase) {
+    var rl = racks.map(function (r, i) { return 'R' + (D.rackNumber(r) || i + 1); });
+    var headers = ['#', 'Category', 'Log reviewer', 'Test item'].concat(rl.map(function (x) { return x + ' outcome'; })).concat(rl.map(function (x) { return x + ' Case ID'; }))
+      .concat(['Passed', 'Failed', 'Blocked', 'Not Applicable', 'Active', 'No Case', 'Done']);
+    var rows = rowsInOrder.map(function (row, n) {
+      return [n + 1, row.category || '', D.categoryReviewer ? D.categoryReviewer(row.category, phase) : '', row.title]
+        .concat(row.cells.map(function (c) { return c ? c.outcome : 'No Case'; }))
+        .concat(row.cells.map(function (c) { return c ? { value: c.testCase.id, href: D.wiUrl(c.testCase.id) } : ''; }))
+        .concat([row.counts.Passed, row.counts.Failed, row.counts.Blocked, row.counts['Not Applicable'], row.counts.Active, racks.length - row.present, (row.present - row.counts.Active) + '/' + racks.length]);
+    });
+    return { headers: headers, rows: rows };
+  };
+  D.outcomeMatrixExportName = function (ext, phase) { return D.reportPrefix() + '-' + (phase === 'phase2' ? 'Phase-2' : 'Phase-1') + '-Test-Item-Matrix-' + D.reportStamp() + '.' + ext; };
+  D.exportOutcomeMatrixCsv = function (rowsInOrder, racks, phase) {
+    var t = D.outcomeMatrixExportTable(rowsInOrder, racks, phase), lines = [t.headers.map(D.csvValue).join(',')];
+    t.rows.forEach(function (r) { lines.push(r.map(function (v) { return D.csvValue(v && typeof v === 'object' ? v.value : v); }).join(',')); });
+    D.downloadBlob('\ufeff' + lines.join('\r\n'), 'text/csv;charset=utf-8', D.outcomeMatrixExportName('csv', phase));
+    D.setStatus('Downloaded Test item × Rack CSV with ' + t.rows.length + ' test item(s).', 'info');
+  };
+  D.exportOutcomeMatrixExcel = function (rowsInOrder, racks, filterLabel, phase) {
+    var t = D.outcomeMatrixExportTable(rowsInOrder, racks, phase), rl = racks.map(function (r, i) { return 'R' + (D.rackNumber(r) || i + 1); });
+    var totals = racks.map(function (r, i) { var c = { Passed: 0, Failed: 0, Blocked: 0, 'Not Applicable': 0, Active: 0 }, none = 0; rowsInOrder.forEach(function (row) { var cell = row.cells[i]; if (cell) c[cell.outcome]++; else none++; }); return [rl[i] + ' · ' + r.label, c.Passed, c.Failed, c.Blocked, c['Not Applicable'], c.Active, none]; });
+    var summary = [['Phase', D.phaseLabel(phase)], ['Generated', D.fmt(new Date().toISOString())], ['View', filterLabel || ''], ['Test items', rowsInOrder.length]];
+    var widths = [40, 130, 110, 420].concat(rl.map(function () { return 110; })).concat(rl.map(function () { return 90; })).concat([70, 70, 70, 100, 70, 70, 70]);
+    var bytes = D.xlsxWorkbook([
+      { name: 'Test items', headers: t.headers, rows: t.rows, widths: widths },
+      { name: 'Rack totals', headers: ['Rack', 'Passed', 'Failed', 'Blocked', 'Not Applicable', 'Active', 'No Case'], rows: totals, widths: [200, 80, 80, 80, 110, 80, 80] },
+      { name: 'Summary', headers: ['Item', 'Value'], rows: summary, widths: [120, 420] }
+    ]);
+    D.downloadBlob(bytes, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', D.outcomeMatrixExportName('xlsx', phase));
+    D.setStatus('Downloaded Test item × Rack Excel with ' + t.rows.length + ' test item(s).', 'info');
+  };
   D.outcomeMatrix = function (racks) {
     var wrap = D.el('div', 'omatrix'), rows = D.outcomeMatrixRows(racks), mode = D.S.matrixSort || 'failed', only = D.S.matrixFilter || 'all', group = D.S.matrixGroup || 'category';
     D.S.matrixCatCollapsedByPhase = D.S.matrixCatCollapsedByPhase || {};
@@ -2979,7 +3012,10 @@
     var legend = D.el('span', 'omatrix-legend');
     D.OUTCOME_ORDER.forEach(function (k) { var c = D.el('span', 'omatrix-cell mini', D.OUTCOME_ABBR[k]); c.style.background = D.outcomeColor(k); legend.appendChild(c); legend.appendChild(D.el('span', 'small', k)); });
     var gap = D.el('span', 'omatrix-cell mini gap', '–'); legend.appendChild(gap); legend.appendChild(D.el('span', 'small', 'No Case with this title'));
-    tools.appendChild(groupSel); tools.appendChild(sortSel); tools.appendChild(filterSel); tools.appendChild(legend); wrap.appendChild(tools);
+    var mExport = D.el('span', 'bug-export'), mCsv = D.el('button', null, 'Download CSV'), mXlsx = D.el('button', null, 'Download Excel');
+    mCsv.type = 'button'; mXlsx.type = 'button'; mCsv.title = mXlsx.title = 'Test items as shown (current group, sort and filter), with each Rack\'s outcome and Case ID';
+    mExport.appendChild(mCsv); mExport.appendChild(mXlsx);
+    tools.appendChild(groupSel); tools.appendChild(sortSel); tools.appendChild(filterSel); tools.appendChild(legend); tools.appendChild(mExport); wrap.appendChild(tools);
     var scroll = D.el('div', 'table-scroll'), table = D.el('table', 'omatrix-table'), thead = D.el('thead'), hr = D.el('tr');
     hr.appendChild(D.el('th', 'omatrix-idx', '#')); hr.appendChild(D.el('th', null, 'Test item (' + rows.length + ')'));
     racks.forEach(function (rack) { hr.appendChild(D.el('th', 'omatrix-rack', 'R' + (D.rackNumber(rack) || '?'))); });
@@ -3013,6 +3049,11 @@
         members.forEach(function (row) { ordered.push(row); });
       });
     }
+    var exportRows = ordered.filter(function (row) { return !row.header; });
+    var viewLabel = [groupSel, sortSel, filterSel].map(function (sel) { return sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].textContent : ''; }).join(' · ');
+    var matrixPhase = D.S.phase || 'phase1';
+    mCsv.addEventListener('click', function () { D.exportOutcomeMatrixCsv(exportRows, racks, matrixPhase); });
+    mXlsx.addEventListener('click', function () { D.exportOutcomeMatrixExcel(exportRows, racks, viewLabel, matrixPhase); });
     var n = 0, currentCat = null;
     ordered.forEach(function (row) {
       if (row.header) {
