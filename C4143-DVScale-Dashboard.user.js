@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         C4143 DV-Scale Rack Test Status Dashboard
 // @namespace    local.ado.dvscale.dashboard
-// @version      1.18.2
+// @version      1.18.3
 // @description  Adds Bug List and MSFT-Misc Portal tabs next to the Phase tabs; uses five fixed Execute Test Point outcomes (queried by Test Case ID across all plans, rates over all Cases) by Rack, distinct colors, compact metrics, and staged background supplemental loading.
 // @homepageURL  https://github.com/alan512627/azure-devops-state-monitoring
 // @supportURL   https://github.com/alan512627/azure-devops-state-monitoring/issues
@@ -3520,6 +3520,67 @@
     return { report: report, all: all, common: common, single: single, issues: issues, r1Common: r1Common, perRack: perRack, expectedOf: expectedOf, tipOf: tipOf,
       commonOk: common.filter(function (x) { return x.status === 'ok'; }).length, noChild: all.filter(function (x) { return !x.home && !x.elsewhere; }).length, missing: report.gapCells };
   };
+  // Bug Links export: test items as shown (filter / Bug focus applied, category order) + one row per Bug.
+  D.bugLinksExportTables = function (chk, rowsInOrder, racks, phase) {
+    var rl = racks.map(function (r, i) { return 'R' + (D.rackNumber(r) || i + 1); });
+    function linkText(l, key) {
+      var exp = chk.expectedOf[key], ok = !exp || (exp === 'child' ? l.link !== 'related' : l.link !== 'child');
+      var kind = l.link === 'both' ? 'C+R' : l.link === 'child' ? 'C' : 'R';
+      return '#' + l.bug.id + ' ' + kind + (ok && exp === 'child' ? '★' : '') + (ok ? '' : ' (should be ' + (exp === 'child' ? 'Child' : 'Related') + ')');
+    }
+    var headers = ['#', 'Category', 'Log reviewer', 'Test item'];
+    rl.forEach(function (x) { headers.push(x + ' outcome', x + ' Case ID', x + ' Bugs', x + ' check'); });
+    headers.push('Failed without bug', 'Link issues');
+    var itemRows = rowsInOrder.map(function (row, n) {
+      var out = [n + 1, row.category || '', D.categoryReviewer ? D.categoryReviewer(row.category, phase) : '', row.title], gaps = [], issues = 0;
+      row.cells.forEach(function (c, i) {
+        if (!c) { out.push('No Case', '', '', ''); return; }
+        var problems = [];
+        var texts = c.inTest.map(function (l) {
+          var key = l.bug.id + '|' + row.key + '|' + i, t = linkText(l, key);
+          if (/should be/.test(t)) { problems.push(t); issues++; }
+          return t;
+        });
+        if (c.gap) { gaps.push(rl[i]); problems.unshift('Failed without bug'); }
+        out.push(c.outcome, { value: c.testCase.id, href: D.wiUrl(c.testCase.id) }, texts.join('; '), problems.length ? problems.join('; ') : 'OK');
+      });
+      out.push(gaps.join(' '), issues);
+      return out;
+    });
+    var listIds = {}; ((D.S.bugList && D.S.bugList.items) || []).forEach(function (b) { listIds[b.id] = 1; });
+    var bugRows = chk.all.map(function (x) {
+      var e = x.e, home = x.home ? rl[x.home.i] + ' · ' + x.home.title + ' #' + x.home.testCase.id : x.elsewhere || ('None' + (x.suggest ? ' — suggest ' + rl[x.suggest.i] + ' · ' + x.suggest.title + ' #' + x.suggest.testCase.id : ''));
+      var linked = e.hits.map(function (h) { return rl[h.i] + ' #' + h.testCase.id + ' ' + (h.link === 'both' ? 'C+R' : h.link === 'child' ? 'C' : 'R'); }).join('; ');
+      return [{ value: e.bug.id, href: D.wiUrl(e.bug.id) }, e.bug.title || '', e.bug.state || '', String(e.bug.created || '').slice(0, 10), D.S.bugList && D.S.bugList.status === 'ok' ? (listIds[e.bug.id] ? 'Yes' : 'No') : '',
+        e.hits.length, Object.keys(e.items).length, (e.racks[0] || []).length, home, x.expected, linked, x.problems.length ? x.problems.join('; ') : 'OK'];
+    });
+    return { itemHeaders: headers, itemRows: itemRows,
+      bugHeaders: ['Bug ID', 'Title', 'State', 'Created', 'In Bug List', 'Cases', 'Test items', 'R1 Cases', 'Child (Parent) Case', 'Expected', 'Linked on (Rack · Case · link)', 'Check'], bugRows: bugRows };
+  };
+  D.bugLinksExportName = function (ext, phase) { return D.reportPrefix() + '-' + (phase === 'phase2' ? 'Phase-2' : 'Phase-1') + '-Bug-Links-' + D.reportStamp() + '.' + ext; };
+  D.exportBugLinksCsv = function (chk, rowsInOrder, racks, phase) {
+    var t = D.bugLinksExportTables(chk, rowsInOrder, racks, phase), lines = [t.itemHeaders.map(D.csvValue).join(',')];
+    t.itemRows.forEach(function (r) { lines.push(r.map(function (v) { return D.csvValue(v && typeof v === 'object' ? v.value : v); }).join(',')); });
+    D.downloadBlob('\ufeff' + lines.join('\r\n'), 'text/csv;charset=utf-8', D.bugLinksExportName('csv', phase));
+    D.setStatus('Downloaded Bug Links CSV with ' + t.itemRows.length + ' test item(s).', 'info');
+  };
+  D.exportBugLinksExcel = function (chk, rowsInOrder, racks, phase, viewLabel) {
+    var t = D.bugLinksExportTables(chk, rowsInOrder, racks, phase), rl = racks.map(function (r, i) { return 'R' + (D.rackNumber(r) || i + 1); });
+    var widths = [40, 130, 110, 380]; rl.forEach(function () { widths.push(100, 90, 260, 220); }); widths.push(140, 90);
+    var rackRows = chk.perRack.map(function (r, i) { return [rl[i] + ' · ' + r.rack.label, r.failed, r.missing, r.home, r.related, r.issues]; });
+    var summary = [['Phase', D.phaseLabel(phase)], ['Generated', D.fmt(new Date().toISOString())], ['View', viewLabel || ''], ['Test window', chk.report.range.label + ' (Taipei)'], ['Test items in export', t.itemRows.length],
+      ['Bugs in this Phase', chk.all.length], ['R1 common Bugs', chk.r1Common.length], ['Common Bugs (2+ Cases)', chk.common.length], ['Linked correctly', chk.all.length - chk.issues.length],
+      ['No Child (Parent)', chk.noChild], ['Link issues', chk.issues.length], ['Failed without bug', chk.missing],
+      ['Rule', 'One Parent per Bug: Child on exactly one Case (★), Related on every other Case; that Case is on Rack 1 when the Bug appears on Rack 1, otherwise on the lowest-numbered Rack with the Bug.']];
+    var bytes = D.xlsxWorkbook([
+      { name: 'Test items', headers: t.itemHeaders, rows: t.itemRows, widths: widths },
+      { name: 'Bugs', headers: t.bugHeaders, rows: t.bugRows, widths: [80, 380, 90, 90, 80, 60, 70, 70, 360, 380, 420, 260] },
+      { name: 'Per Rack', headers: ['Rack', 'Failed', 'Failed without bug', 'Child (Parent)', 'Related', 'Bugs with link issues'], rows: rackRows, widths: [200, 70, 130, 110, 80, 160] },
+      { name: 'Summary', headers: ['Item', 'Value'], rows: summary, widths: [170, 620] }
+    ]);
+    D.downloadBlob(bytes, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', D.bugLinksExportName('xlsx', phase));
+    D.setStatus('Downloaded Bug Links Excel with ' + t.itemRows.length + ' test item(s) and ' + t.bugRows.length + ' Bug(s).', 'info');
+  };
   D.bugLinkCheckView = function (phase) {
     var racks = D.phaseRacks(phase), wrap = D.el('div', 'extra-view'), head = D.el('div', 'extra-head');
     head.appendChild(D.el('h2', null, D.phaseLabel(phase) + ' Bug Links')); wrap.appendChild(head);
@@ -3585,6 +3646,12 @@
     filterSel.value = filter; bar.appendChild(filterSel);
     var focus = D.S.linkCheckBug || null;
     if (focus) { var fc = D.el('button', 'lc-focus-btn on', 'Showing Bug #' + focus + ' ✕'); fc.type = 'button'; fc.addEventListener('click', function () { focusBug(focus); }); bar.appendChild(fc); }
+    var lExport = D.el('span', 'bug-export'), lCsv = D.el('button', null, 'Download CSV'), lXlsx = D.el('button', null, 'Download Excel'), linkExportRows = [];
+    lCsv.type = 'button'; lXlsx.type = 'button'; lCsv.title = 'Test items as shown, with each Rack\'s outcome, Case ID, Bugs and check'; lXlsx.title = lCsv.title + ' + Bugs, Per Rack and Summary sheets';
+    var lView = function () { return filterSel.options[filterSel.selectedIndex].textContent + (focus ? ' · Bug #' + focus : ''); };
+    lCsv.addEventListener('click', function () { D.exportBugLinksCsv(chk, linkExportRows, racks, phase); });
+    lXlsx.addEventListener('click', function () { D.exportBugLinksExcel(chk, linkExportRows, racks, phase, lView()); });
+    lExport.appendChild(lCsv); lExport.appendChild(lXlsx); bar.appendChild(lExport);
     mb.appendChild(bar);
     var issueIds = {}; chk.issues.forEach(function (x) { issueIds[x.e.bug.id] = 1; });
     var ms = D.el('div', 'table-scroll'), mt = D.el('table', 'itb-table'), mh = D.el('tr'), mth = D.el('thead');
@@ -3603,6 +3670,7 @@
       var reviewer = D.categoryReviewer ? D.categoryReviewer(name, phase) : ''; hc.appendChild(D.el('span', 'omatrix-cat-owner' + (reviewer ? '' : ' unset'), 'Log reviewer: ' + (reviewer || '—')));
       h.appendChild(hc); mbody.appendChild(h);
       members.forEach(function (row) {
+        linkExportRows.push(row);
         var tr = D.el('tr'); tr.appendChild(D.el('td', 'itb-title', row.title));
         row.cells.forEach(function (c, i) {
           var td = D.el('td', 'itb-cell' + (c && c.gap ? ' lc-missing' : ''));
