@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         C4143 DV-Scale Rack Test Status Dashboard
 // @namespace    local.ado.dvscale.dashboard
-// @version      1.18.6
+// @version      1.18.7
 // @description  Rack dashboard with Phase 2 Case Review: cross-phase Bug links, Failed Execute points on Closed Bugs and duplicate master status.
 // @homepageURL  https://github.com/alan512627/azure-devops-state-monitoring
 // @supportURL   https://github.com/alan512627/azure-devops-state-monitoring/issues
@@ -2409,7 +2409,7 @@
   };
   D.caseIndexAll = function () {
     var map = {};
-    ['phase1', 'phase2'].forEach(function (phase) { D.phaseRacks(phase).forEach(function (rack) { D.collect(rack, 'Test Case').forEach(function (c) { map[c.id] = { id: c.id, title: c.title, rack: rack.label, phase: D.phaseLabel(phase) }; }); }); });
+    ['phase1', 'phase2'].forEach(function (phase) { D.phaseRacks(phase).forEach(function (rack) { D.collect(rack, 'Test Case').forEach(function (c) { map[c.id] = { id: c.id, title: c.title, rack: rack.label, phase: D.phaseLabel(phase), point: c.latestTestPoint || null }; }); }); });
     return map;
   };
   // Test Cases linked to a Bug, from the Bug's own links: Parent (expected exactly one) and Child / Related.
@@ -2611,8 +2611,9 @@
         var id = D.testPointCaseId(p), raw = D.testPointOutcome(p);
         if (!id || p.isActive === false) return;
         var rack = D.rackNumber({ title: (p.configuration || {}).name || '' });
-        var outcome = /^(active|passed|pass|failed|fail|blocked|block|not ?applicable|n\/a|na)$/i.test(raw) ? D.resultOutcomeKey(raw) : 'Unknown';
-        (points[id] = points[id] || []).push({ rack: rack, outcome: outcome });
+        // Same mapping as the Phase tabs: anything that is not Passed / Failed / Blocked / Not Applicable (Unspecified, None,
+        // In progress, not run …) counts as Active.
+        (points[id] = points[id] || []).push({ rack: rack, outcome: D.resultOutcomeKey(raw), raw: raw || 'Unspecified', date: D.testPointDate(p) || '' });
       });
       token = next || page.continuationToken;
       if (token && tokens.has(token)) throw new Error('Repeated page');
@@ -2684,22 +2685,32 @@
       if (ids.delete(+b.id)) review.masters[b.id] = { id: b.id, title: b.title, state: b.state };
     });
     if (ids.size && D.S.bugList === list) {
-      var more = Array.from(ids);
-      while (more.length) {
-        try {
-          var page = await D.apiFetch(api + 'workitemsbatch?api-version=6.0', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ids: more.splice(0, 200), fields: ['System.Title', 'System.State', 'System.WorkItemType'], errorPolicy: 'Omit' })
-          });
-          page.value.forEach(function (w) {
-            if (w.fields['System.WorkItemType'] === 'Bug') review.masters[w.id] = { id: w.id, title: w.fields['System.Title'], state: w.fields['System.State'] };
-          });
-        } catch (error) { review.masterWarning = true; }
-      }
+      // errorPolicy Omit returns null for IDs that are deleted or not readable; one bad ID must not drop the others.
+      var res = await D.safeBatch(base, Array.from(ids), { fields: ['System.Title', 'System.State', 'System.WorkItemType', 'System.TeamProject'] });
+      res.values.forEach(function (w) {
+        if (!w || !w.fields) return;
+        review.masters[w.id] = { id: w.id, title: w.fields['System.Title'], state: w.fields['System.State'], type: w.fields['System.WorkItemType'], project: w.fields['System.TeamProject'] };
+      });
+      ids.forEach(function (id) { if (!review.masters[id]) review.masters[id] = { id: id, missing: true }; });
+      if (res.errors.length) review.masterWarning = true;
     }
     await pointsTask;
     review.status = 'ok';
     review.at = new Date().toISOString();
+  };
+  // Outcome of one linked Case: the same Test Point the Phase tabs show when the Case is on the dashboard; otherwise the
+  // Phase 2 Execute suite (latest point on the Case's Rack). Unknown only when no Test Point is found, with the reason.
+  D.reviewCaseOutcome = function (id, k, rack, audit) {
+    if (k.point) return { outcome: D.resultOutcomeKey(k.point.outcome), note: 'Phase tab · ' + (k.point.outcome || 'Unspecified'), rack: 0 };
+    var all = audit.points[id] || [], points = all.filter(function (p) { return !rack || !p.rack || p.rack === rack; });
+    if (points.length) {
+      var latest = points.slice().sort(function (a, b) { return String(b.date).localeCompare(String(a.date)); })[0];
+      var same = points.every(function (p) { return p.outcome === latest.outcome; });
+      return { outcome: latest.outcome, note: 'Execute · ' + latest.raw + (points.length > 1 ? ' · latest of ' + points.length + ' Test Points' + (same ? '' : ' (different outcomes)') : ''), rack: points.length === 1 || same ? latest.rack : 0 };
+    }
+    if (audit.pointsFailed) return { outcome: 'Unknown', note: 'Execute could not be read', rack: 0 };
+    if (all.length) return { outcome: 'Unknown', note: 'Test Points only on another Rack', rack: 0 };
+    return { outcome: 'Unknown', note: k.phase ? k.phase + ' Case with no Test Point' : 'Case not in this Query or the Phase 2 Execute suite', rack: 0 };
   };
   D.caseReviewRows = function (list, index) {
     var audit = list.audit, rows = new Map(), missing = list.reviewMissing || 0, unreadable = 0;
@@ -2710,9 +2721,8 @@
       b.review.cases.forEach(function (c) {
         var id = String(c.id), k = index[id] || {}, rack = D.rackNumber({ label: k.rack });
         if (!rows.has(id)) {
-          var points = (audit.points[id] || []).filter(function (p) { return !rack || !p.rack || p.rack === rack; });
-          rows.set(id, { id: id, title: k.title || c.title, rack: rack || (points.length === 1 && points[0].rack) || 0,
-            outcome: points.length === 1 ? points[0].outcome : 'Unknown', bugs: [] });
+          var res = D.reviewCaseOutcome(id, k, rack, audit);
+          rows.set(id, { id: id, title: k.title || c.title, rack: rack || res.rack || 0, outcome: res.outcome, outcomeNote: res.note, bugs: [] });
         }
         var row = rows.get(id);
         if (!row.bugs.some(function (x) { return +x.id === +b.id; })) row.bugs.push(b);
@@ -2740,7 +2750,7 @@
     }
     closure.ids.forEach(function (id) {
       var m = audit.masters[id] || { id: id }, line = D.el('div');
-      var status = !m.state ? 'Unknown' : D.bugIsOpen(m) ? 'Open · ' + m.state : m.state;
+      var status = !m.state ? (m.missing ? 'Not found / no access' : 'Not loaded') : (m.type && m.type !== 'Bug' ? m.type + ' · ' : '') + (D.bugIsOpen(m) ? 'Open · ' + m.state : m.state);
       var label = D.el('strong', null, status);
       label.style.color = !m.state ? '#fbbf24' : D.bugStateColor(m.state);
       line.append(D.bugAnchor(m), ' ', label, D.el('div', 'small', closure.source + (m.title ? ' · ' + m.title : ' · unavailable')));
@@ -2908,6 +2918,7 @@
           tr.insertCell().textContent = r.rack || '—';
           tr.insertCell().append(D.caseAnchor(r), ' ', r.title);
           var outcome = tr.insertCell(); outcome.textContent = r.outcome; outcome.style.color = D.OUTCOME_COLORS[r.outcome] || '#94a3b8';
+          if (r.outcomeNote) { outcome.title = r.outcomeNote; if (r.outcome === 'Unknown') outcome.appendChild(D.el('div', 'small', r.outcomeNote)); }
           var direct = tr.insertCell(), masters = tr.insertCell();
           r.bugs.forEach(function (b) {
             var line = D.el('div'); line.append(D.bugAnchor(b), ' ' + b.state + (cross(b) ? ' · Cross-phase' : '')); direct.appendChild(line);
