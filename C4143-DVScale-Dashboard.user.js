@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         C4143 DV-Scale Rack Test Status Dashboard
 // @namespace    local.ado.dvscale.dashboard
-// @version      1.18.7
+// @version      1.18.8
 // @description  Rack dashboard with Phase 2 Case Review: cross-phase Bug links, Failed Execute points on Closed Bugs and duplicate master status.
 // @homepageURL  https://github.com/alan512627/azure-devops-state-monitoring
 // @supportURL   https://github.com/alan512627/azure-devops-state-monitoring/issues
@@ -2712,6 +2712,18 @@
     if (all.length) return { outcome: 'Unknown', note: 'Test Points only on another Rack', rack: 0 };
     return { outcome: 'Unknown', note: k.phase ? k.phase + ' Case with no Test Point' : 'Case not in this Query or the Phase 2 Execute suite', rack: 0 };
   };
+  // A Closed Bug closed as a duplicate is still tracked while its master (the unique Bug ID, in Phase 1 or Phase 2) is
+  // not Closed. 'tracked' = some master not Closed; 'closed' = no duplicate master, or every master Closed;
+  // 'unknown' = closed as Duplicate but the master could not be identified or read.
+  D.reviewClosedTracking = function (b, audit) {
+    var c = audit.closures[b.id];
+    if (!c) return 'unknown';
+    if (!c.ids.length) return c.incomplete || /^duplicate$/i.test(c.disposition || '') ? 'unknown' : 'closed';
+    var masters = c.ids.map(function (id) { return audit.masters[id] || {}; });
+    if (masters.some(function (m) { return m.state && !/^closed$/i.test(m.state); })) return 'tracked';
+    if (masters.some(function (m) { return !m.state; })) return 'unknown';
+    return 'closed';
+  };
   D.caseReviewRows = function (list, index) {
     var audit = list.audit, rows = new Map(), missing = list.reviewMissing || 0, unreadable = 0;
     var bugs = list.items.filter(function (b) { return b.bugQuerySources && b.bugQuerySources.phase2Source; });
@@ -2731,10 +2743,15 @@
     var cases = Array.from(rows.values());
     cases.forEach(function (r) {
       r.closed = r.bugs.filter(function (b) { return /^closed$/i.test(b.state); });
-      r.flag = '';
+      r.flag = ''; r.tracked = false;
       if (r.closed.length && r.outcome === 'Failed') {
+        var track = r.closed.map(function (b) { return D.reviewClosedTracking(b, audit); });
+        var realClosed = track.filter(function (t) { return t === 'closed'; }).length, unknownClosed = track.filter(function (t) { return t === 'unknown'; }).length;
+        if (!realClosed && !unknownClosed) { r.tracked = true; return; } // every Closed Bug is a duplicate of a master that is not Closed
+        var trackedByMaster = track.indexOf('tracked') >= 0;
         if (r.bugs.some(function (b) { return b.state && D.bugIsOpen(b); })) r.flag = 'open';
-        else if (missing || r.bugs.some(function (b) { return !b.state || !/^(closed|resolved)$/i.test(b.state); })) r.flag = 'check';
+        else if (missing || unknownClosed || r.bugs.some(function (b) { return !b.state || !/^(closed|resolved)$/i.test(b.state); })) r.flag = 'check';
+        else if (trackedByMaster) r.flag = 'open';
         else r.flag = r.closed.length === r.bugs.length ? 'only' : 'resolved';
       }
     });
@@ -2778,7 +2795,7 @@
     if (audit.pointsFailed) notice('Execute unavailable · outcomes are unknown. Reload bugs to retry.');
     if (audit.masterWarning) notice('Some duplicate masters could not be loaded. Unknown does not mean Closed.');
     if (!cases.length) return notice('No verified Phase 2 links available for this review.');
-    var flags = { only: 'Closed only', resolved: 'Also resolved', open: 'Also open', check: 'Check links' };
+    var flags = { only: 'Closed only', resolved: 'Also resolved', open: 'Also open / master open', check: 'Check links' };
     var flagged = cases.filter(function (r) { return r.flag; }), unknown = cases.filter(function (r) { return r.outcome === 'Unknown'; });
     var links = cases.reduce(function (n, r) { return n + r.bugs.length; }, 0);
     var cards = D.el('div', 'cards'), closed = bugs.filter(function (b) { return /^closed$/i.test(b.state); });
@@ -2786,7 +2803,8 @@
     [['Linked Bugs', bugs.length, '#60a5fa'], ['Cross-phase Bugs', bugs.filter(cross).length, '#c084fc'],
       ['Closed Bugs', closed.length, '#2dd4bf'], ['Bug / Case links', links, '#38bdf8'], ['Unique Cases', cases.length, '#818cf8'],
       ['Failed + Closed', unknown.length === cases.length ? '—' : flagged.length, '#f87171'],
-      ['Closed only · Failed', report.missing || unknown.length === cases.length ? '—' : flagged.filter(function (r) { return r.flag === 'only'; }).length, '#fb7185']]
+      ['Closed only · Failed', report.missing || unknown.length === cases.length ? '—' : flagged.filter(function (r) { return r.flag === 'only'; }).length, '#fb7185'],
+      ['Failed · tracked by master', cases.filter(function (r) { return r.tracked; }).length, '#94a3b8']]
       .forEach(function (c) { cards.appendChild(D.card(c[0], c[1], c[2])); });
     var execute = D.el('a', null, 'Phase 2 Execute ↗');
     execute.href = D.CFG.org + '/' + encodeURIComponent(D.CFG.project) + '/_testPlans/execute?planId=' + suite.plan + '&suiteId=' + suite.suite;
@@ -2802,6 +2820,7 @@
     option(choice, 'all', 'All linked Cases');
     option(choice, 'flag', 'Failed + Closed Bug');
     Object.keys(flags).forEach(function (k) { option(choice, k, 'Failed · ' + flags[k]); });
+    option(choice, 'tracked', 'Failed · Closed duplicate, master not Closed');
     option(choice, 'cross', 'Cross-phase'); option(choice, 'unknown', 'Unknown outcome');
     option(choice, 'masterOpen', 'Open duplicate master'); option(choice, 'masterUnknown', 'Unknown duplicate master');
     option(rack, '', 'All racks');
@@ -2847,6 +2866,7 @@
       cases.forEach(function (r) {
         if (state.rack && String(r.rack) !== state.rack) return;
         if (scope === 'flag' && !r.flag) return;
+        if (scope === 'tracked' && !r.tracked) return;
         if (scope === 'cross' && !r.bugs.some(cross)) return;
         if (scope === 'unknown' && r.outcome !== 'Unknown') return;
         if (flags[scope] && r.flag !== scope) return;
@@ -2882,7 +2902,7 @@
           var b = g.bug, tr = body.insertRow();
           tr.insertCell().append(D.bugAnchor(b), cross(b) ? ' · Cross-phase' : '');
           var status = tr.insertCell(); status.textContent = b.state; status.style.color = D.bugStateColor(b.state);
-          if (g.cases.some(function (r) { return r.flag; }) && /^closed$/i.test(b.state)) tr.className = 'review-failed';
+          if (g.cases.some(function (r) { return r.flag; }) && /^closed$/i.test(b.state) && D.reviewClosedTracking(b, audit) !== 'tracked') tr.className = 'review-failed';
           tr.insertCell().textContent = b.title;
           var linked = tr.insertCell();
           g.cases.forEach(function (r) {
@@ -2908,13 +2928,15 @@
         var label = D.el('strong', null, 'Failed · ' + flags[key] + ' ' + n);
         label.style.color = riskColors[key]; breakdown.appendChild(label);
       });
+      var nTracked = withClosed.filter(function (r) { return r.tracked; }).length;
+      if (nTracked) { var tl = D.el('strong', null, 'Failed · tracked by master (not highlighted) ' + nTracked); tl.style.color = '#94a3b8'; breakdown.appendChild(tl); }
       if (breakdown.childNodes.length) second.appendChild(breakdown);
       function caseTable(parent, entries) {
         if (!entries.length) return;
         var body = table(parent, ['Review', 'Rack', 'Case · original title', 'Outcome', 'Direct Bugs · state', 'Duplicate master / disposition']);
         entries.forEach(function (r) {
           var tr = body.insertRow(); tr.dataset.flag = r.flag;
-          tr.insertCell().textContent = flags[r.flag] || '—';
+          tr.insertCell().textContent = flags[r.flag] || (r.tracked ? 'Tracked by master' : '—');
           tr.insertCell().textContent = r.rack || '—';
           tr.insertCell().append(D.caseAnchor(r), ' ', r.title);
           var outcome = tr.insertCell(); outcome.textContent = r.outcome; outcome.style.color = D.OUTCOME_COLORS[r.outcome] || '#94a3b8';
