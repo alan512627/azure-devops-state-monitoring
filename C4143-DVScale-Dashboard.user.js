@@ -2609,7 +2609,8 @@
       if (!Array.isArray(page.value)) throw new Error('No Test Point list');
       page.value.forEach(function (p) {
         var id = D.testPointCaseId(p), raw = D.testPointOutcome(p);
-        if (!id || p.isActive === false) return;
+        // isActive is false once a point has a completed result (Passed / Failed); it does not mean the point was removed.
+        if (!id) return;
         var rack = D.rackNumber({ title: (p.configuration || {}).name || '' });
         // Same mapping as the Phase tabs: anything that is not Passed / Failed / Blocked / Not Applicable (Unspecified, None,
         // In progress, not run …) counts as Active.
