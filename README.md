@@ -4,9 +4,16 @@ Azure DevOps Rack Test Status Dashboard 提供 Tampermonkey userscript 與原生
 
 ## 目前版本
 
-- Dashboard：[C4143-DVScale-Dashboard.user.js](./C4143-DVScale-Dashboard.user.js)（固定安裝網址，腳本內版本 v1.18.4；本分支待合併 `main`）
+- Dashboard：[C4143-DVScale-Dashboard.user.js](./C4143-DVScale-Dashboard.user.js)（固定安裝網址，腳本內版本 v1.18.5；本分支待合併 `main`）
 
 Bug List 的 Phase 2 使用 Query `e3064688-38a0-4639-98fa-f944b149277a`，以 `C4143_Scale_Phase2` tag 區分；未帶此 tag 的 Bug 歸入 Phase 1，包含兩個 Query 回傳的 Closed Bug。總數按 Bug ID 去重；Query 未回傳的項目不會被推測補入。
+
+**Bug List → Phase 2 Case Review**：以這個 Query 全部狀態的 Bug 為範圍，找直接連到 Phase 2 Test Case 的項目，包含沒有 Phase 2 tag 的跨階段 Bug，不限建立日期。上方卡片為全體統計；按 Rack、ID、原始標題或風險篩選時，下方 Case 表和 Bug 表一起更新。要看目前仍 Failed 且只掛已結案 Bug 的 Case，選 `Failed · Closed only`。
+
+- 只標記 Execute 為 Failed 且掛有 Closed Bug 的 Case：紅色表示只掛 Closed，橘色表示還有 Resolved，黃色表示另有 Open。缺資料時看提示及 Check links，無法判定的 Outcome 為 Unknown。
+- 重複主單與直接掛在 Case 上的 Bug 分開計算。優先採用 Duplicate Of，另檢查明確指出主單 ID 的結案紀錄；只掛 Related 不代表重複。主單讀不到顯示 Unknown，Resolved 不算 Open。
+- 使用 `Reload bugs` 重查連結、Execute 與主單。若需離線查看，請等新子分頁載入完成後再匯出 HTML。手機窄螢幕的檢視頁首會隨內容捲動。
+
 - 開發與維護文件：[C4143-DVScale-Dashboard-HANDOFF.md](./C4143-DVScale-Dashboard-HANDOFF.md)
 - Azure DevOps Extension：[azure-devops-extension](./azure-devops-extension)；可安裝 VSIX 位於 `release/C4143-DVScale-Dashboard-Extension.vsix`
 - Azure DevOps organization：`https://azurecsi.visualstudio.com`
@@ -119,7 +126,7 @@ v1.9.0 新增左側 `Insights` 分頁：
 
 - **真實 Pass／Fail**：每個 Case 的主要 outcome 以 Azure DevOps Test Plans「Execute」頁的 Test Point outcome 為準（以 `POST _apis/test/points` 依 Case ID 跨所有 Test Plan／Suite 查詢）；只呈現 `Passed`、`Failed`、`Blocked`、`Not Applicable`、`Active` 五種固定分類，分別使用綠、紅、橘、黃、靛色。Pass／Fail Rate 只顯示百分比，分母為選定時間範圍內的全部 Case，與 Outcome 圓餅圖同一基準。
 - **快速 Re-query**：核心 Query、Rack、Case 與狀態先完成並呈現 Overview／Rack；Child Bug History 驗證與 Test Point outcome 會在背景補載，完成後只更新相關統計。Core Work Item、Relation 與 Child Work Item 批次採有限並行，避免循序等待又不造成無限制 API 壓力。背景完成前的卡片不會被當作最終 Bug／Test Result 統計。
-- **Bug List 分頁**（Phase 2 旁）：唯讀執行 C4143 Bug query（`6f1d299f-eaa4-4d06-9d7f-0b6161f04788`），顯示 Total／Open／Resolved／Closed／Linked to Cases 卡片、State 圓餅圖、Severity 長條圖，以及可搜尋（含建立者）、依 State 篩選、點欄位排序的 Bug 表（含 `Created By` 建立者欄）；Bug List 分為三個子分頁：**Overview**（Phase 1／Phase 2／Total 的 Bug 數、Open、有無 Parent Case、各 State 與 Severity 對照表，以及兩個 Phase 的 State 圓餅圖）、**Phase 1 Bugs**、**Phase 2 Bugs**。Bug 的 Tags 含 `C4143_Scale_Phase2` 即為 Phase 2（不分大小寫、忽略空白／底線／連字號），其餘皆為 Phase 1。各 Phase 子分頁有自己的卡片、圖表、表格與匯出（檔名含 Phase）。依 Bug 本身的 link 顯示兩欄：`Parent Test Case`（Bug 的 Parent link 指向的 Test Case，每條 Bug 應至少有一條；沒有時標紅 `No parent Case`，可用 State 選單的 `No parent Test Case` 篩選）與 `Child / Related Test Cases`（標 C／R）。不在目前 Query 的 Case 以其 Project 名稱標示；兩個 Phase 皆列，Phase 2 加 `P2` 前綴。卡片 `WITH PARENT CASE`、`NO PARENT CASE`；匯出同樣分兩欄。表格右上可 `Download CSV`、`Download Excel`（Bugs＋Summary 兩個工作表，ID 與 URL 為超連結）、`Download PDF`（A4 橫向，含統計卡、State／Severity 圖與 Bug 表；以瀏覽器列印對話框輸出，目的地選「另存為 PDF」）；三者皆匯出目前篩選與排序後的 Bug。
+- **Bug List 分頁**（Phase 2 旁）：唯讀執行 C4143 的兩個 Bug Query，顯示 Total／Open／Resolved／Closed／Linked to Cases 卡片、State 圓餅圖、Severity 長條圖，以及可搜尋（含建立者）、依 State 篩選、點欄位排序的 Bug 表（含 `Created By` 建立者欄）；Bug List 分為四個子分頁：**Overview**（Phase 1／Phase 2／Total 的 Bug 數、Open、有無 Parent Case、各 State 與 Severity 對照表，以及兩個 Phase 的 State 圓餅圖）、**Phase 1 Bugs**、**Phase 2 Bugs**、**Phase 2 Case Review**（跨 Phase 關聯與結案追蹤，詳見開頭）。Bug 的 Tags 含 `C4143_Scale_Phase2` 即為 Phase 2（不分大小寫、忽略空白／底線／連字號），其餘皆為 Phase 1。各 Phase 子分頁有自己的卡片、圖表、表格與匯出（檔名含 Phase）。依 Bug 本身的 link 顯示兩欄：`Parent Test Case`（Bug 的 Parent link 指向的 Test Case，每條 Bug 應至少有一條；沒有時標紅 `No parent Case`，可用 State 選單的 `No parent Test Case` 篩選）與 `Child / Related Test Cases`（標 C／R）。不在目前 Query 的 Case 以其 Project 名稱標示；兩個 Phase 皆列，Phase 2 加 `P2` 前綴。卡片 `WITH PARENT CASE`、`NO PARENT CASE`；匯出同樣分兩欄。表格右上可 `Download CSV`、`Download Excel`（Bugs＋Summary 兩個工作表，ID 與 URL 為超連結）、`Download PDF`（A4 橫向，含統計卡、State／Severity 圖與 Bug 表；以瀏覽器列印對話框輸出，目的地選「另存為 PDF」）；三者皆匯出目前篩選與排序後的 Bug。
 - **MSFT-Misc Portal 分頁**：C4143 Outline（SharePoint）、Test plan query、Test Plan、Bug query、Azure storage Logs container、CRC-SDK-Repo 連結卡；每張卡可 Edit／Reset，修改只存在本機瀏覽器（localStorage）。
 - **Execution Timeline**：Phase 1 Execution Timeline 在資料較早結束時至少延伸至 2026-11-13，最早日期 bar 與左側分格線保留小間距。
 - **Re-query timing**：完成後的提示會回報 core 與 supplemental 的秒數，方便區分主查詢與背景驗證的實際延遲。

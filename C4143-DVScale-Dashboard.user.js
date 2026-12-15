@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         C4143 DV-Scale Rack Test Status Dashboard
 // @namespace    local.ado.dvscale.dashboard
-// @version      1.18.4
-// @description  Adds Bug List and MSFT-Misc Portal tabs next to the Phase tabs; uses five fixed Execute Test Point outcomes (queried by Test Case ID across all plans, rates over all Cases) by Rack, distinct colors, compact metrics, and staged background supplemental loading.
+// @version      1.18.5
+// @description  Rack dashboard with Phase 2 Case Review: cross-phase Bug links, Failed Execute points on Closed Bugs and duplicate master status.
 // @homepageURL  https://github.com/alan512627/azure-devops-state-monitoring
 // @supportURL   https://github.com/alan512627/azure-devops-state-monitoring/issues
 // @updateURL    https://raw.githubusercontent.com/alan512627/azure-devops-state-monitoring/main/C4143-DVScale-Dashboard.user.js
@@ -255,6 +255,7 @@
       throw new Error('HTTP ' + res.status + (errorText ? ': ' + errorText : ''));
     }
     if ((res.headers.get('content-type') || '').indexOf('json') < 0) throw new Error('AUTH');
+    if (opts.onHeaders) opts.onHeaders(res.headers);
     return res.json();
   };
   D.normalizeFieldName = function (value) {
@@ -2304,6 +2305,7 @@
     '9254024e-6a97-44ed-953b-1aa07d38fb48': {
       bugQuery: { name: 'C4143 Scale Test Bugs', org: 'https://azurecsi.visualstudio.com', project: 'Dev', queryId: '6f1d299f-eaa4-4d06-9d7f-0b6161f04788' },
       phase2BugQuery: { name: 'C4143 Phase 2 Bugs', org: 'https://azurecsi.visualstudio.com', project: 'Dev', queryId: 'e3064688-38a0-4639-98fa-f944b149277a' },
+      reviewSuite: { plan: 3998844, suite: 4070370 },
       portal: [
         { key: 'outline', title: 'C4143 Outline on SharePoint', note: 'SharePoint outline document', url: '' },
         { key: 'testQuery', title: 'Test plan query (Phase1/Phase2)', note: 'Azure DevOps Query', url: 'https://azurecsi.visualstudio.com/Dev/_queries/query/9254024e-6a97-44ed-953b-1aa07d38fb48/' },
@@ -2323,7 +2325,7 @@
     if (!extras || !extras.bugQuery) { D.S.bugList = { status: 'none', items: [] }; return; }
     var cfg = extras.bugQuery, base = D.S.mode === 'proxy' ? D.getProxy() : cfg.org.replace(/\/+$/, '');
     var apiBase = base + '/' + encodeURIComponent(cfg.project) + '/_apis/wit/';
-    D.S.bugList = Object.assign({}, D.S.bugList || {}, { status: 'loading', query: cfg });
+    var pending = D.S.bugList = Object.assign({}, D.S.bugList || {}, { status: 'loading', query: cfg });
     try {
       var configs = [cfg].concat(extras.phase2BugQuery ? [extras.phase2BugQuery] : []), ids = [], seen = {}, memberships = {};
       var queries = await Promise.all(configs.map(function (q) { return D.apiFetch(apiBase + 'wiql/' + q.queryId + '?api-version=6.0&$top=5000'); }));
@@ -2358,11 +2360,15 @@
         var relPages = await D.mapLimit(batches, 3, function (batch) {
           return D.apiFetch(apiBase + 'workitemsbatch?api-version=6.0', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: batch, '$expand': 'relations', errorPolicy: 'Omit' }) });
         });
-        var relOf = {}, targets = {}, known = D.caseIndexAll();
+        var relOf = {}, targets = {}, known = D.caseIndexAll(), reviewFields = {};
         relPages.forEach(function (page) { (page.value || []).forEach(function (w) {
           if (!w) return;
+          var fields = w.fields || {};
+          var disposition = Object.keys(fields).find(function (key) { return /(?:^|\.)Disposition$/i.test(key); });
+          reviewFields[w.id] = disposition ? String(fields[disposition] || '') : '';
           relOf[w.id] = (w.relations || []).map(function (r) {
             var kind = r.rel === 'System.LinkTypes.Hierarchy-Reverse' ? 'parent' : r.rel === 'System.LinkTypes.Hierarchy-Forward' ? 'child' : r.rel === 'System.LinkTypes.Related' ? 'related' : '';
+            if (!kind && !/^System\.LinkTypes\.Remote/i.test(r.rel)) kind = r.rel === 'System.LinkTypes.Duplicate-Reverse' ? 'master' : 'other';
             var tid = kind ? D.relationWorkItemId(r) : null; if (!tid) return null;
             if (!known[tid]) targets[tid] = 1;
             return { id: tid, link: kind };
@@ -2371,19 +2377,33 @@
         var unknown = Object.keys(targets).map(Number), info = {}, uChunks = [];
         for (var u = 0; u < unknown.length; u += 200) uChunks.push(unknown.slice(u, u + 200));
         var uPages = await D.mapLimit(uChunks, 3, function (chunk) {
-          return D.apiFetch(apiBase + 'workitemsbatch?api-version=6.0', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: chunk, fields: ['System.Id', 'System.WorkItemType', 'System.Title', 'System.TeamProject'], errorPolicy: 'Omit' }) });
+          return fetchBatch(chunk, ['System.Id', 'System.WorkItemType', 'System.Title', 'System.TeamProject', 'System.Tags']);
         });
-        uPages.forEach(function (page) { (page.value || []).forEach(function (w) { if (w && w.fields) info[w.id] = { type: w.fields['System.WorkItemType'], title: w.fields['System.Title'], project: w.fields['System.TeamProject'] }; }); });
+        uPages.forEach(function (page) { (page.value || []).forEach(function (w) { if (w && w.fields) info[w.id] = { type: w.fields['System.WorkItemType'], title: w.fields['System.Title'], project: w.fields['System.TeamProject'], tags: w.fields['System.Tags'] }; }); });
         items.forEach(function (item) {
           var rels = relOf[item.id]; if (!rels) return;
           var isCase = function (r) { return known[r.id] || (info[r.id] && info[r.id].type === 'Test Case'); };
           var dec = function (r) { var k = known[r.id], i = info[r.id] || {}; return { id: r.id, link: r.link, title: k ? k.title : i.title || '', project: i.project || '' }; };
+          if (item.bugQuerySources.phase2Source) {
+            item.review = {
+              disposition: reviewFields[item.id],
+              masters: rels.filter(function (r) { return r.link === 'master'; }).map(function (r) { return r.id; }),
+              cases: rels.filter(function (r) {
+                return known[r.id] ? known[r.id].phase === 'Phase 2' : isCase(r) && D.phaseFromTags(info[r.id].tags) === 'phase2';
+              }).map(dec),
+              unreadable: rels.filter(function (r) { return !known[r.id] && !info[r.id] && r.link !== 'master'; }).length
+            };
+          }
+          rels = rels.filter(function (r) { return r.link !== 'master' && r.link !== 'other'; });
           item.relCases = { parent: rels.filter(function (r) { return r.link === 'parent' && isCase(r); }).map(dec), other: rels.filter(function (r) { return r.link !== 'parent' && isCase(r); }).map(dec),
             parentOther: rels.filter(function (r) { return r.link === 'parent' && !isCase(r); }).map(function (r) { var i = info[r.id] || {}; return { id: r.id, type: i.type || '?', title: i.title || '' }; }) };
         });
       } catch (relError) { D.S.bugListRelWarning = 'Bug links could not be read: ' + String((relError && relError.message) || relError); }
-      D.S.bugList = { status: 'ok', items: items, query: cfg, loadedAt: new Date().toISOString() };
+      if (D.S.bugList !== pending) return;
+      D.S.bugList = { status: 'ok', items: items, query: cfg, loadedAt: new Date().toISOString(),
+        reviewMissing: ids.filter(function (id) { return memberships[id].phase2Source && !byId[id]; }).length };
     } catch (error) {
+      if (D.S.bugList !== pending) return;
       D.S.bugList = { status: 'error', items: (D.S.bugList && D.S.bugList.items) || [], query: cfg, error: String((error && error.message) || error) };
     }
   };
@@ -2576,6 +2596,305 @@
     }, 300);
     D.setStatus('Opening the print dialog for the Bug List PDF (' + bugs.length + ' Bug(s)) — choose "Save as PDF" as the destination.', 'info');
   };
+  // This review follows the linked Case's phase, not the Bug's phase or the in-test date window.
+  D.reviewPoints = async function (base, suite) {
+    var url = base + '/' + encodeURIComponent(D.CFG.project) + '/_apis/testplan/Plans/' + suite.plan
+      + '/Suites/' + suite.suite + '/TestPoint?isRecursive=true&includePointDetails=true&api-version=7.1';
+    var points = {}, tokens = new Set(), token = '';
+    do {
+      var next = '';
+      var page = await D.apiFetch(url + (token ? '&continuationToken=' + encodeURIComponent(token) : ''), {
+        onHeaders: function (headers) { next = headers.get('x-ms-continuationtoken'); }
+      });
+      if (!Array.isArray(page.value)) throw new Error('No Test Point list');
+      page.value.forEach(function (p) {
+        var id = D.testPointCaseId(p), raw = D.testPointOutcome(p);
+        if (!id || p.isActive === false) return;
+        var rack = D.rackNumber({ title: (p.configuration || {}).name || '' });
+        var outcome = /^(active|passed|pass|failed|fail|blocked|block|not ?applicable|n\/a|na)$/i.test(raw) ? D.resultOutcomeKey(raw) : 'Unknown';
+        (points[id] = points[id] || []).push({ rack: rack, outcome: outcome });
+      });
+      token = next || page.continuationToken;
+      if (token && tokens.has(token)) throw new Error('Repeated page');
+      tokens.add(token);
+    } while (token);
+    return points;
+  };
+  D.duplicateReference = function (text) {
+    // Never infer a master from a plain Related link, a matching title or a bare ID.
+    var plain = String(text || '').replace(/<a\b[^>]*\/_workitems\/edit\/(\d+)[^>]*>/gi, ' #$1 ')
+      .replace(/<[^>]+>/g, ' ').replace(/&nbsp;|&#160;/gi, ' ');
+    var m = /\bdup(?:licate)?\s+of\s*:?\s*(?:bug\s*)?#?\s*(\d+)\b/i.exec(plain);
+    if (!m || /\b(?:not|never|isn't)\s+(?:a\s+)?$/i.test(plain.slice(0, m.index))) return null;
+    return Number(m[1]);
+  };
+  D.reviewClosure = async function (bug, api) {
+    var data = bug.review;
+    var ids = data.masters.slice(), source = 'Duplicate Of';
+    if (!ids.length && D.duplicateReference(bug.reason)) {
+      ids.push(D.duplicateReference(bug.reason)); source = 'Reason';
+    }
+    var disposition = data.disposition, incomplete = false;
+    if (!ids.length && (!disposition || /^duplicate$/i.test(disposition))) {
+      try {
+        var skip = 0, changes = [], boundary = '';
+        do {
+          var page = await D.apiFetch(api + bug.id + '/updates?$top=200&$skip=' + skip + '&api-version=7.1');
+          changes = changes.concat(page.value); skip += page.value.length;
+        } while (page.value.length === 200);
+        changes.sort(function (a, b) { return b.rev - a.rev; });
+        for (var update of changes) {
+          var f = update.fields || {}, state = f['System.State'] || {};
+          if (state.oldValue && state.newValue && !/^(closed|resolved)$/i.test(state.newValue)) {
+            boundary = (f['System.ChangedDate'] || {}).newValue || update.revisedDate || 'unknown';
+            break;
+          }
+          var key = Object.keys(f).find(function (k) { return /(?:^|\.)Disposition$/i.test(k); });
+          if (!disposition && key) disposition = f[key].newValue;
+          if (disposition && !/^duplicate$/i.test(disposition)) break;
+          var ref = D.duplicateReference((f['System.History'] || {}).newValue);
+          if (ref) { ids.push(ref); source = 'History'; break; }
+        }
+        // Some Discussion entries are not copied into System.History.
+        if (!ids.length && /^duplicate$/i.test(disposition || bug.reason)) {
+          var comments = await D.apiFetch(api + bug.id + '/comments?$top=100&order=desc&api-version=7.1-preview.4');
+          for (var comment of comments.comments || []) {
+            if (comment.isDeleted || (boundary && !(Date.parse(comment.createdDate) >= Date.parse(boundary)))) continue;
+            var mentioned = D.duplicateReference(comment.text);
+            if (mentioned) { ids.push(mentioned); source = 'Discussion'; break; }
+          }
+          if (!ids.length && comments.continuationToken) incomplete = true;
+        }
+      } catch (error) { incomplete = true; }
+    }
+    return { ids: ids.filter(function (id) { return +id !== +bug.id; }), source: source, disposition: disposition, incomplete: incomplete };
+  };
+  D.loadCaseReview = async function (list, suite) {
+    var base = D.baseFor(), api = base + '/' + encodeURIComponent(D.CFG.project) + '/_apis/wit/';
+    var review = list.audit = { status: 'loading', points: {}, closures: {}, masters: {} };
+    var closed = list.items.filter(function (b) { return b.review && b.review.cases.length && /^closed$/i.test(b.state); });
+    var pointsTask = D.reviewPoints(base, suite).then(function (points) { review.points = points; })
+      .catch(function () { review.pointsFailed = true; });
+    await D.mapLimit(closed, 3, async function (b) {
+      if (D.S.bugList === list) review.closures[b.id] = await D.reviewClosure(b, api + 'workItems/');
+    });
+    var ids = new Set();
+    Object.values(review.closures).forEach(function (c) { c.ids.forEach(function (id) { ids.add(id); }); });
+    list.items.forEach(function (b) {
+      if (ids.delete(+b.id)) review.masters[b.id] = { id: b.id, title: b.title, state: b.state };
+    });
+    if (ids.size && D.S.bugList === list) {
+      var more = Array.from(ids);
+      while (more.length) {
+        try {
+          var page = await D.apiFetch(api + 'workitemsbatch?api-version=6.0', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ids: more.splice(0, 200), fields: ['System.Title', 'System.State', 'System.WorkItemType'], errorPolicy: 'Omit' })
+          });
+          page.value.forEach(function (w) {
+            if (w.fields['System.WorkItemType'] === 'Bug') review.masters[w.id] = { id: w.id, title: w.fields['System.Title'], state: w.fields['System.State'] };
+          });
+        } catch (error) { review.masterWarning = true; }
+      }
+    }
+    await pointsTask;
+    review.status = 'ok';
+    review.at = new Date().toISOString();
+  };
+  D.caseReviewRows = function (list, index) {
+    var audit = list.audit, rows = new Map(), missing = list.reviewMissing || 0, unreadable = 0;
+    var bugs = list.items.filter(function (b) { return b.bugQuerySources && b.bugQuerySources.phase2Source; });
+    bugs.forEach(function (b) {
+      if (!b.review) { missing++; return; }
+      unreadable += b.review.unreadable || 0;
+      b.review.cases.forEach(function (c) {
+        var id = String(c.id), k = index[id] || {}, rack = D.rackNumber({ label: k.rack });
+        if (!rows.has(id)) {
+          var points = (audit.points[id] || []).filter(function (p) { return !rack || !p.rack || p.rack === rack; });
+          rows.set(id, { id: id, title: k.title || c.title, rack: rack || (points.length === 1 && points[0].rack) || 0,
+            outcome: points.length === 1 ? points[0].outcome : 'Unknown', bugs: [] });
+        }
+        var row = rows.get(id);
+        if (!row.bugs.some(function (x) { return +x.id === +b.id; })) row.bugs.push(b);
+      });
+    });
+    var cases = Array.from(rows.values());
+    cases.forEach(function (r) {
+      r.closed = r.bugs.filter(function (b) { return /^closed$/i.test(b.state); });
+      r.flag = '';
+      if (r.closed.length && r.outcome === 'Failed') {
+        if (r.bugs.some(function (b) { return b.state && D.bugIsOpen(b); })) r.flag = 'open';
+        else if (missing || r.bugs.some(function (b) { return !b.state || !/^(closed|resolved)$/i.test(b.state); })) r.flag = 'check';
+        else r.flag = r.closed.length === r.bugs.length ? 'only' : 'resolved';
+      }
+    });
+    var order = ['only', 'resolved', 'open', 'check', ''];
+    cases.sort(function (a, b) { return order.indexOf(a.flag) - order.indexOf(b.flag) || a.rack - b.rack || a.id - b.id; });
+    return { cases: cases, missing: missing, unreadable: unreadable, bugs: bugs.filter(function (b) { return b.review && b.review.cases.length; }) };
+  };
+  D.reviewMasterCell = function (b, audit) {
+    var cell = D.el('td'), closure = audit.closures[b.id];
+    if (!closure) return D.el('td', 'small', '—');
+    if (!closure.ids.length) {
+      cell.textContent = closure.incomplete ? 'History unavailable' : /^duplicate$/i.test(closure.disposition) ? 'Duplicate · ID unknown' : closure.disposition || 'No duplicate identified';
+    }
+    closure.ids.forEach(function (id) {
+      var m = audit.masters[id] || { id: id }, line = D.el('div');
+      var status = !m.state ? 'Unknown' : D.bugIsOpen(m) ? 'Open · ' + m.state : m.state;
+      var label = D.el('strong', null, status);
+      label.style.color = !m.state ? '#fbbf24' : D.bugStateColor(m.state);
+      line.append(D.bugAnchor(m), ' ', label, D.el('div', 'small', closure.source + (m.title ? ' · ' + m.title : ' · unavailable')));
+      cell.appendChild(line);
+    });
+    return cell;
+  };
+  D.caseReviewView = function (list, index, suite) {
+    var root = D.el('div', 'case-review'), audit = list.audit;
+    function notice(msg) { root.appendChild(D.el('div', 'review-note', msg)); return root; }
+    if (list.status !== 'ok') return notice('Review unavailable until the Bug queries finish successfully.');
+    if (!audit && D.S.mode !== 'snapshot') {
+      D.loadCaseReview(list, suite).catch(function () { list.audit.status = 'error'; }).then(function () {
+        if (D.S.bugList !== list) return;
+        if (D.S.view === 'bugs' && D.S.bugSub === 'review') D.renderExtraView();
+      });
+      audit = list.audit;
+    }
+    if (!audit || (D.S.mode === 'snapshot' && audit.status !== 'ok')) return notice('No completed review in this snapshot. Open the live review before exporting.');
+    if (audit.status === 'loading') return notice('Checking Phase 2 Execute outcomes and duplicate masters …');
+    if (audit.status !== 'ok') return notice('Review unavailable. Reload bugs to retry.');
+    var report = D.caseReviewRows(list, index), cases = report.cases, bugs = report.bugs;
+    if (report.missing) notice('Partial data · ' + report.missing + ' Bug or link records unavailable. Closed-only classification withheld.');
+    if (report.unreadable) notice(report.unreadable + ' linked work item(s) unavailable for classification. Counts reflect readable links only.');
+    if (audit.pointsFailed) notice('Execute unavailable · outcomes are unknown. Reload bugs to retry.');
+    if (audit.masterWarning) notice('Some duplicate masters could not be loaded. Unknown does not mean Closed.');
+    if (!cases.length) return notice('No verified Phase 2 links available for this review.');
+    var flags = { only: 'Closed only', resolved: 'Also resolved', open: 'Also open', check: 'Check links' };
+    var flagged = cases.filter(function (r) { return r.flag; }), unknown = cases.filter(function (r) { return r.outcome === 'Unknown'; });
+    var links = cases.reduce(function (n, r) { return n + r.bugs.length; }, 0);
+    var cards = D.el('div', 'cards'), closed = bugs.filter(function (b) { return /^closed$/i.test(b.state); });
+    var cross = function (b) { return D.bugPhase(b) === 'phase1'; };
+    [['Linked Bugs', bugs.length, '#60a5fa'], ['Cross-phase Bugs', bugs.filter(cross).length, '#c084fc'],
+      ['Closed Bugs', closed.length, '#2dd4bf'], ['Bug / Case links', links, '#38bdf8'], ['Unique Cases', cases.length, '#818cf8'],
+      ['Failed + Closed', unknown.length === cases.length ? '—' : flagged.length, '#f87171'],
+      ['Closed only · Failed', report.missing || unknown.length === cases.length ? '—' : flagged.filter(function (r) { return r.flag === 'only'; }).length, '#fb7185']]
+      .forEach(function (c) { cards.appendChild(D.card(c[0], c[1], c[2])); });
+    var execute = D.el('a', null, 'Phase 2 Execute ↗');
+    execute.href = D.CFG.org + '/' + encodeURIComponent(D.CFG.project) + '/_testPlans/execute?planId=' + suite.plan + '&suiteId=' + suite.suite;
+    execute.target = '_blank'; execute.rel = 'noopener';
+    var meta = D.el('div', 'small');
+    meta.append(execute, ' · ' + D.fmt(audit.at) + ' · All states in the Phase 2 source query, including Bugs without the Phase 2 tag. Direct links only. Unknown outcomes: ' + unknown.length);
+    root.append(cards, meta);
+    var breakdown = D.el('div', 'review-breakdown');
+    var riskColors = { only: '#fda4af', resolved: '#fdba74', open: '#fde68a', check: '#94a3b8' };
+    Object.keys(flags).forEach(function (key) {
+      var count = flagged.filter(function (r) { return r.flag === key; }).length;
+      if (!count) return;
+      var label = D.el('strong', null, flags[key] + ' · ' + count);
+      label.style.color = riskColors[key]; breakdown.appendChild(label);
+    });
+    if (flagged.length) root.appendChild(breakdown);
+    var box = D.box('Phase 2 Cases'), bar = D.el('div', 'bug-toolbar'), choice = D.el('select'), rack = D.el('select'), search = D.el('input');
+    var state = D.S.reviewFilter || (D.S.reviewFilter = { scope: 'all', rack: '', search: '' });
+    function option(sel, key, label) { var o = D.el('option', null, label); o.value = key; sel.appendChild(o); }
+    choice.setAttribute('aria-label', 'Review scope'); rack.setAttribute('aria-label', 'Review rack');
+    option(choice, 'all', 'All linked Cases');
+    option(choice, 'flag', 'Failed + Closed Bug');
+    Object.keys(flags).forEach(function (k) { option(choice, k, 'Failed · ' + flags[k]); });
+    option(choice, 'cross', 'Cross-phase'); option(choice, 'unknown', 'Unknown outcome');
+    option(choice, 'masterOpen', 'Open duplicate master'); option(choice, 'masterUnknown', 'Unknown duplicate master');
+    option(rack, '', 'All racks');
+    for (var n = 1; n <= 5; n++) option(rack, String(n), 'Rack ' + n);
+    choice.value = state.scope; rack.value = state.rack;
+    search.type = 'search'; search.placeholder = 'Search Case, Bug or master ID / title'; search.value = state.search;
+    var count = D.el('span', 'small'); bar.append(choice, rack, search, count); box.appendChild(bar);
+    function table(parent, names) {
+      var wrap = D.el('div', 'review-scroll'), t = D.el('table'), head = t.createTHead().insertRow();
+      names.forEach(function (name) { head.appendChild(D.el('th', null, name)); });
+      wrap.appendChild(t); parent.appendChild(wrap); return t.createTBody();
+    }
+    var body = table(box, ['Review', 'Rack', 'Case · original title', 'Outcome', 'Direct Bugs · state', 'Duplicate master / disposition']);
+    var detail = D.box('Linked Bugs · original titles and duplicate masters');
+    var totals = D.el('div', 'small'); totals.style.marginBottom = '10px'; detail.appendChild(totals);
+    var bugBody = table(detail, ['Bug', 'State', 'Original title', 'Phase 2 Cases', 'Duplicate master / disposition']);
+    root.append(box, detail);
+    function draw() {
+      body.textContent = ''; bugBody.textContent = '';
+      var q = state.search.toLowerCase().trim(), scope = state.scope, groups = new Map();
+      cases.forEach(function (r) {
+        if (state.rack && String(r.rack) !== state.rack) return;
+        if (scope === 'flag' && !r.flag) return;
+        if (scope === 'cross' && !r.bugs.some(cross)) return;
+        if (scope === 'unknown' && r.outcome !== 'Unknown') return;
+        if (flags[scope] && r.flag !== scope) return;
+        if (scope === 'masterOpen' || scope === 'masterUnknown') {
+          if (!r.closed.some(function (bug) {
+            var c = audit.closures[bug.id];
+            if (!c.ids.length) return scope === 'masterUnknown' && (c.incomplete || /^duplicate$/i.test(c.disposition));
+            return c.ids.some(function (id) {
+              var master = audit.masters[id];
+              return scope === 'masterUnknown' ? !master || !master.state : master && master.state && D.bugIsOpen(master);
+            });
+          })) return;
+        }
+        var text = [r.id, r.title, r.outcome];
+        r.bugs.forEach(function (b) {
+          text.push(b.id, b.title, b.state);
+          var c = audit.closures[b.id];
+          if (c) c.ids.forEach(function (id) { text.push(id, (audit.masters[id] || {}).title); });
+        });
+        if (q && !text.join(' ').toLowerCase().includes(q.replace(/^#/, ''))) return;
+        var tr = body.insertRow(); tr.dataset.flag = r.flag;
+        tr.insertCell().textContent = flags[r.flag] || '—';
+        tr.insertCell().textContent = r.rack || '—';
+        tr.insertCell().append(D.caseAnchor(r), ' ', r.title);
+        var outcome = tr.insertCell(); outcome.textContent = r.outcome; outcome.style.color = D.OUTCOME_COLORS[r.outcome] || '#94a3b8';
+        var direct = tr.insertCell(), masters = tr.insertCell();
+        r.bugs.forEach(function (b) {
+          var group = groups.get(b.id) || { bug: b, cases: [] };
+          group.cases.push(r); groups.set(b.id, group);
+          var line = D.el('div'); line.append(D.bugAnchor(b), ' ' + b.state + (cross(b) ? ' · Cross-phase' : '')); direct.appendChild(line);
+          if (audit.closures[b.id]) {
+            var info = D.reviewMasterCell(b, audit);
+            var item = D.el('div'); if (r.closed.length > 1) item.append('#' + b.id + ' → ');
+            item.append(...info.childNodes); masters.appendChild(item);
+          }
+        });
+      });
+      var bugStates = new Map(), masterStates = new Map(), masterIds = new Set();
+      function increment(map, key) { map.set(key, (map.get(key) || 0) + 1); }
+      function summary(map) { return Array.from(map, function (entry) { return entry.join(' '); }).join(' · '); }
+      groups.forEach(function (g) {
+        var b = g.bug, tr = bugBody.insertRow();
+        increment(bugStates, b.state || 'Unknown');
+        var closure = audit.closures[b.id];
+        if (closure) closure.ids.forEach(function (id) {
+          if (masterIds.has(id)) return;
+          masterIds.add(id);
+          var master = audit.masters[id];
+          increment(masterStates, !master || !master.state ? 'Unknown' : D.bugIsOpen(master) ? 'Open' : master.state);
+        });
+        tr.insertCell().append(D.bugAnchor(b), cross(b) ? ' · Cross-phase' : '');
+        tr.insertCell().textContent = b.state; tr.insertCell().textContent = b.title;
+        var linked = tr.insertCell();
+        g.cases.forEach(function (r) { linked.append(D.caseAnchor(r), ' '); });
+        tr.appendChild(D.reviewMasterCell(b, audit));
+      });
+      count.textContent = body.rows.length + ' Cases · ' + groups.size + ' Bugs';
+      totals.textContent = groups.size ? 'Direct Bugs: ' + summary(bugStates)
+        + (masterIds.size ? '  |  Duplicate masters (' + masterIds.size + '): ' + summary(masterStates) : '') : 'No matching links.';
+      [body, bugBody].forEach(function (tbody) {
+        var headings = tbody.parentNode.tHead.rows[0].cells;
+        for (var row of tbody.rows) for (var cell of row.cells) cell.dataset.label = headings[cell.cellIndex].textContent;
+      });
+    }
+    function filter() { state.scope = choice.value; state.rack = rack.value; state.search = search.value; draw(); }
+    search.addEventListener('input', filter); choice.addEventListener('change', filter); rack.addEventListener('change', filter);
+    draw(); return root;
+  };
+  D.CSS += "\n.bug-subtabs{flex-wrap:wrap}.case-review{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}.case-review .cards{margin:0;overflow:auto}.case-review .box{min-width:0}.review-scroll{overflow:auto;max-height:54vh}.review-scroll table{min-width:940px;width:100%;border-collapse:separate;border-spacing:0}.review-scroll th{position:sticky;top:0;background:#1b2a42;z-index:1}.review-scroll td{white-space:normal;overflow-wrap:anywhere;vertical-align:top;max-width:320px;line-height:1.5}.review-scroll td a{white-space:nowrap}.review-scroll td>div+div{margin-top:5px}.review-scroll tr[data-flag]:not([data-flag='']) td:first-child{border-left:3px solid currentColor;font-weight:700}.review-scroll tr[data-flag=only] td:first-child{color:#fda4af;background:#491e30}.review-scroll tr[data-flag=resolved] td:first-child{color:#fdba74;background:#422816}.review-scroll tr[data-flag=open] td:first-child,.review-scroll tr[data-flag=check] td:first-child{color:#fde68a;background:#3b321b}.review-note{color:#fcd58e;padding:8px 12px;background:#342916;border-radius:6px}.case-review .bug-toolbar>*{min-width:0;max-width:100%}";
+  D.CSS += "\n.review-breakdown{display:flex;gap:18px;flex-wrap:wrap;font-size:13px}"
+    + "\n@media(max-width:760px){body:has(.case-review) .dvdash-top,body:has(.case-review) .bug-sticky{position:static}.dvdash-top .phase-tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}.phase-tabs .phase-tab.portal-sep{margin:0}.case-review .bug-toolbar input{width:100%}.case-review .bug-toolbar select{flex:1}.case-review .cards .card{min-width:145px}}";
+  D.CSS += "\n@media(max-width:760px){.review-scroll{max-height:none}.review-scroll table,.review-scroll tbody,.review-scroll tr{display:block;min-width:0}.review-scroll thead{position:absolute;clip-path:inset(100%);width:1px;height:1px;overflow:hidden}.review-scroll tr{border:1px solid #283a55;border-radius:8px;overflow:hidden;margin-bottom:10px}.review-scroll td{display:block;max-width:none;padding:7px 10px}.review-scroll td::before{content:attr(data-label);display:block;color:#9fb3d0;font-size:10px;text-transform:uppercase}.review-scroll td:nth-child(-n+2){display:inline-block;width:50%}}";
   D.bugListView = function () {
     var wrap = D.el('div', 'extra-view'), list = D.S.bugList || { status: 'idle', items: [] }, extras = D.queryExtras();
     var head = D.el('div', 'extra-head'), h = D.el('h2', null, 'Bug List');
@@ -2595,15 +2914,22 @@
     allItems.forEach(function (b) { linkedOf[b.id] = D.bugLinkedCases(b, fallbackLinks, caseIndex); });
     // Sub-tabs: Overview / Phase 1 Bugs / Phase 2 Bugs (Phase 2 = Tags contain C4143_Scale_Phase2).
     var sub = D.S.bugSub || (function () { try { return localStorage.getItem('dvdashBugSub'); } catch (e) { return null; } })() || 'overview';
-    if (['overview', 'phase1', 'phase2'].indexOf(sub) < 0) sub = 'overview';
+    if (['overview', 'phase1', 'phase2', 'review'].indexOf(sub) < 0 || (sub === 'review' && !extras.reviewSuite)) sub = 'overview';
     D.S.bugSub = sub;
     var split = D.bugPhaseSummary(allItems), subBar = D.el('div', 'bug-subtabs');
-    [['overview', 'Overview · ' + allItems.length], ['phase1', 'Phase 1 Bugs · ' + split.phase1.length], ['phase2', 'Phase 2 Bugs · ' + split.phase2.length]].forEach(function (t) {
+    var tabs = [['overview', 'Overview · ' + allItems.length], ['phase1', 'Phase 1 Bugs · ' + split.phase1.length], ['phase2', 'Phase 2 Bugs · ' + split.phase2.length]];
+    if (extras.reviewSuite) tabs.push(['review', 'Phase 2 Case Review']);
+    tabs.forEach(function (t) {
       var btn = D.el('button', 'bug-subtab' + (sub === t[0] ? ' active' : ''), t[1]); btn.type = 'button'; btn.setAttribute('data-sub', t[0]);
       btn.addEventListener('click', function () { D.S.bugSub = t[0]; try { localStorage.setItem('dvdashBugSub', t[0]); } catch (e) {} D.renderExtraView(); });
       subBar.appendChild(btn);
     });
     stickyTop.appendChild(subBar);
+    if (sub === 'review') {
+      reload.disabled = D.S.mode === 'snapshot';
+      wrap.appendChild(D.caseReviewView(list, caseIndex, extras.reviewSuite));
+      return wrap;
+    }
     if (sub === 'overview') { var ov = D.bugListOverview(allItems, linkedOf), ovCards = ov.querySelector('.cards'); if (ovCards) stickyTop.appendChild(ovCards); wrap.appendChild(ov); return wrap; }
     var items = split[sub] || [], phaseName = sub === 'phase2' ? 'Phase 2' : 'Phase 1';
     var open = items.filter(D.bugIsOpen).length, linked = items.filter(function (b) { return linkedOf[b.id].parent.length; }).length, noParent = items.length - linked;
@@ -4048,6 +4374,7 @@
       var res = await D.runQuery({ deferBugHistory: true });
       var coreFinishedAt = (window.performance && performance.now) ? performance.now() : Date.now();
       D.S.racks = res.racks; D.S.loadedAt = new Date().toISOString(); D.S.snapshotMode = false;
+      D.S.bugList = { status: 'loading', items: [] };
       document.getElementById('updated').textContent = 'Updated: ' + D.fmt(D.S.loadedAt);
       if (D.S.active > D.phaseRacks().length + 3) D.S.active = 0;
       D.buildPanels(); D.refresh();
