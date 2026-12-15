@@ -2804,7 +2804,7 @@
       ['Closed Bugs', closed.length, '#2dd4bf'], ['Bug / Case links', links, '#38bdf8'], ['Unique Cases', cases.length, '#818cf8'],
       ['Failed + Closed', unknown.length === cases.length ? '—' : flagged.length, '#f87171'],
       ['Closed only · Failed', report.missing || unknown.length === cases.length ? '—' : flagged.filter(function (r) { return r.flag === 'only'; }).length, '#fb7185'],
-      ['Failed · tracked by master', cases.filter(function (r) { return r.tracked; }).length, '#94a3b8']]
+      ['Failed · tracked by Phase-1 BugID', cases.filter(function (r) { return r.tracked; }).length, '#94a3b8']]
       .forEach(function (c) { cards.appendChild(D.card(c[0], c[1], c[2])); });
     var execute = D.el('a', null, 'Phase 2 Execute ↗');
     execute.href = D.CFG.org + '/' + encodeURIComponent(D.CFG.project) + '/_testPlans/execute?planId=' + suite.plan + '&suiteId=' + suite.suite;
@@ -2820,7 +2820,7 @@
     option(choice, 'all', 'All linked Cases');
     option(choice, 'flag', 'Failed + Closed Bug');
     Object.keys(flags).forEach(function (k) { option(choice, k, 'Failed · ' + flags[k]); });
-    option(choice, 'tracked', 'Failed · Closed duplicate, master not Closed');
+    option(choice, 'tracked', 'Failed · tracked by Phase-1 BugID');
     option(choice, 'cross', 'Cross-phase'); option(choice, 'unknown', 'Unknown outcome');
     option(choice, 'masterOpen', 'Open duplicate master'); option(choice, 'masterUnknown', 'Unknown duplicate master');
     option(rack, '', 'All racks');
@@ -2929,14 +2929,15 @@
         label.style.color = riskColors[key]; breakdown.appendChild(label);
       });
       var nTracked = withClosed.filter(function (r) { return r.tracked; }).length;
-      if (nTracked) { var tl = D.el('strong', null, 'Failed · tracked by master (not highlighted) ' + nTracked); tl.style.color = '#94a3b8'; breakdown.appendChild(tl); }
+      if (nTracked) { var tl = D.el('strong', null, 'Failed · tracked by Phase-1 BugID (not highlighted) ' + nTracked); tl.style.color = '#94a3b8'; breakdown.appendChild(tl); }
       if (breakdown.childNodes.length) second.appendChild(breakdown);
       function caseTable(parent, entries) {
         if (!entries.length) return;
         var body = table(parent, ['Review', 'Rack', 'Case · original title', 'Outcome', 'Direct Bugs · state', 'Duplicate master / disposition']);
         entries.forEach(function (r) {
           var tr = body.insertRow(); tr.dataset.flag = r.flag;
-          tr.insertCell().textContent = flags[r.flag] || (r.tracked ? 'Tracked by master' : '—');
+          var trackedIds = r.tracked ? r.closed.reduce(function (ids, b) { var c = audit.closures[b.id]; (c ? c.ids : []).forEach(function (id) { var m = audit.masters[id]; if (m && m.state && !/^closed$/i.test(m.state) && ids.indexOf('#' + id) < 0) ids.push('#' + id); }); return ids; }, []) : [];
+          tr.insertCell().textContent = flags[r.flag] || (r.tracked ? 'Tracked by Phase-1 BugID ' + trackedIds.join(', ') : '—');
           tr.insertCell().textContent = r.rack || '—';
           tr.insertCell().append(D.caseAnchor(r), ' ', r.title);
           var outcome = tr.insertCell(); outcome.textContent = r.outcome; outcome.style.color = D.OUTCOME_COLORS[r.outcome] || '#94a3b8';
