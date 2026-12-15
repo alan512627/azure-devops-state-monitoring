@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         C4143 DV-Scale Rack Test Status Dashboard
 // @namespace    local.ado.dvscale.dashboard
-// @version      1.18.3
+// @version      1.18.4
 // @description  Adds Bug List and MSFT-Misc Portal tabs next to the Phase tabs; uses five fixed Execute Test Point outcomes (queried by Test Case ID across all plans, rates over all Cases) by Rack, distinct colors, compact metrics, and staged background supplemental loading.
 // @homepageURL  https://github.com/alan512627/azure-devops-state-monitoring
 // @supportURL   https://github.com/alan512627/azure-devops-state-monitoring/issues
@@ -2303,6 +2303,7 @@
   D.QUERY_EXTRAS = {
     '9254024e-6a97-44ed-953b-1aa07d38fb48': {
       bugQuery: { name: 'C4143 Scale Test Bugs', org: 'https://azurecsi.visualstudio.com', project: 'Dev', queryId: '6f1d299f-eaa4-4d06-9d7f-0b6161f04788' },
+      phase2BugQuery: { name: 'C4143 Phase 2 Bugs', org: 'https://azurecsi.visualstudio.com', project: 'Dev', queryId: 'e3064688-38a0-4639-98fa-f944b149277a' },
       portal: [
         { key: 'outline', title: 'C4143 Outline on SharePoint', note: 'SharePoint outline document', url: '' },
         { key: 'testQuery', title: 'Test plan query (Phase1/Phase2)', note: 'Azure DevOps Query', url: 'https://azurecsi.visualstudio.com/Dev/_queries/query/9254024e-6a97-44ed-953b-1aa07d38fb48/' },
@@ -2324,9 +2325,13 @@
     var apiBase = base + '/' + encodeURIComponent(cfg.project) + '/_apis/wit/';
     D.S.bugList = Object.assign({}, D.S.bugList || {}, { status: 'loading', query: cfg });
     try {
-      var wiql = await D.apiFetch(apiBase + 'wiql/' + cfg.queryId + '?api-version=6.0&$top=5000'), ids = [], seen = {};
-      (wiql.workItems || []).forEach(function (w) { if (w && !seen[w.id]) { seen[w.id] = 1; ids.push(w.id); } });
-      (wiql.workItemRelations || []).forEach(function (r) { var t = r && r.target; if (t && !seen[t.id]) { seen[t.id] = 1; ids.push(t.id); } });
+      var configs = [cfg].concat(extras.phase2BugQuery ? [extras.phase2BugQuery] : []), ids = [], seen = {}, memberships = {};
+      var queries = await Promise.all(configs.map(function (q) { return D.apiFetch(apiBase + 'wiql/' + q.queryId + '?api-version=6.0&$top=5000'); }));
+      queries.forEach(function (wiql, queryIndex) {
+        function add(w) { if (!w || w.id == null) return; (memberships[w.id] = memberships[w.id] || {})[queryIndex === 0 ? 'phase1Source' : 'phase2Source'] = true; if (!seen[w.id]) { seen[w.id] = 1; ids.push(w.id); } }
+        (wiql.workItems || []).forEach(add);
+        (wiql.workItemRelations || []).forEach(function (r) { add(r && r.target); });
+      });
       var batches = []; for (var i = 0; i < ids.length; i += 200) batches.push(ids.slice(i, i + 200));
       var fetchBatch = function (batch, fields) {
         return D.apiFetch(apiBase + 'workitemsbatch?api-version=6.0', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: batch, fields: fields, errorPolicy: 'Omit' }) });
@@ -2341,13 +2346,13 @@
       var items = ids.map(function (id) { return byId[id]; }).filter(Boolean).map(function (w) {
         var f = w.fields || {};
         return {
-          id: w.id, title: f['System.Title'] || '', state: f['System.State'] || '', reason: f['System.Reason'] || '', type: f['System.WorkItemType'] || '',
+          id: w.id, title: f['System.Title'] || '', state: f['System.State'] || '', reason: f['System.Reason'] || '', type: f['System.WorkItemType'] || '', bugQuerySources: memberships[w.id] || {},
           assignedTo: D.displayFieldValue(f['System.AssignedTo']), createdBy: D.displayFieldValue(f['System.CreatedBy']),
           created: f['System.CreatedDate'] || null, changed: f['System.ChangedDate'] || null, tags: f['System.Tags'] || '', area: f['System.AreaPath'] || '',
           severity: f['Microsoft.VSTS.Common.Severity'] || '', priority: f['Microsoft.VSTS.Common.Priority'] != null ? String(f['Microsoft.VSTS.Common.Priority']) : '',
           url: cfg.org.replace(/\/+$/, '') + '/' + encodeURIComponent(cfg.project) + '/_workitems/edit/' + w.id
         };
-      }).filter(function (item) { return !item.type || /bug/i.test(item.type); });
+      }).filter(function (item) { return (!item.type || /bug/i.test(item.type)) && (item.bugQuerySources.phase2Source || (item.bugQuerySources.phase1Source && D.bugPhase(item) === 'phase1')); });
       // Each Bug's own links: Parent (Hierarchy-Reverse), Child (Hierarchy-Forward) and Related, to Test Cases only.
       try {
         var relPages = await D.mapLimit(batches, 3, function (batch) {
@@ -2466,7 +2471,11 @@
   };
   D.bugPhaseSummary = function (items) {
     var res = { phase1: [], phase2: [] };
-    (items || []).forEach(function (b) { res[D.bugPhase(b)].push(b); });
+    (items || []).forEach(function (b) {
+      if (!b.bugQuerySources) { res[D.bugPhase(b)].push(b); return; }
+      if (b.bugQuerySources.phase1Source && D.bugPhase(b) === 'phase1') res.phase1.push(b);
+      if (b.bugQuerySources.phase2Source) res.phase2.push(b);
+    });
     return res;
   };
   D.bugListOverview = function (all, linkedOf) {
@@ -2475,7 +2484,7 @@
     [D.card('TOTAL BUGS', all.length, '#fb923c'), D.card('PHASE 1 BUGS', split.phase1.length, '#38bdf8'), D.card('PHASE 2 BUGS', split.phase2.length, '#c084fc'),
       D.card('PHASE 1 OPEN', split.phase1.filter(D.bugIsOpen).length, '#f87171'), D.card('PHASE 2 OPEN', split.phase2.filter(D.bugIsOpen).length, '#f87171')].forEach(function (c) { cards.appendChild(c); });
     wrap.appendChild(cards);
-    wrap.appendChild(D.el('div', 'small fb-note', 'Phase 2 Bug = the Bug\'s Tags contain "' + D.BUG_PHASE2_TAG + '"; every other Bug in the Bug query is Phase 1.'));
+    wrap.appendChild(D.el('div', 'small fb-note', 'Phase 1 uses the original Bug query excluding Phase 2 tagged Bugs; Phase 2 uses its dedicated Bug query, including Closed when returned. Total counts unique Bug IDs across both queries.'));
     var states = D.orderBugStates(Object.keys(all.reduce(function (m, b) { m[b.state || 'Unknown'] = 1; return m; }, {})));
     var sevs = Object.keys(all.reduce(function (m, b) { m[b.severity || 'Not set'] = 1; return m; }, {})).sort();
     var rows = [['Bugs', function (l) { return l.length; }, 'bold'], ['Open', function (l) { return l.filter(D.bugIsOpen).length; }],
@@ -2507,6 +2516,10 @@
     var st = D.S.bugFilterState || '__all', q = String(D.S.bugFilterText || '').trim();
     return (st === '__all' ? 'All states' : st === '__open' ? 'Open only' : 'State = ' + st) + (q ? ' · search "' + q + '"' : '');
   };
+  D.bugExportQuery = function () {
+    var extras = D.queryExtras() || {};
+    return D.S.bugSub === 'phase2' && extras.phase2BugQuery ? extras.phase2BugQuery : extras.bugQuery;
+  };
   D.exportBugCsv = function (visible) {
     var lines = [D.BUG_EXPORT_HEADERS.map(D.csvValue).join(',')];
     visible.forEach(function (v) { lines.push(D.bugExportRow(v.bug, v.links).map(D.csvValue).join(',')); });
@@ -2517,7 +2530,7 @@
     var rows = visible.map(function (v) { var r = D.bugExportRow(v.bug, v.links); r[0] = { value: v.bug.id, href: v.bug.url }; r[14] = { value: v.bug.url, href: v.bug.url }; return r; });
     function countBy(list, fn, order) { var m = {}; list.forEach(function (b) { var k = fn(b) || 'Not set'; m[k] = (m[k] || 0) + 1; }); return (order ? order(Object.keys(m)) : Object.keys(m).sort()).map(function (k) { return [k, m[k]]; }); }
     var bugs = visible.map(function (v) { return v.bug; }), summary = [
-      ['Query', D.queryExtras() && D.queryExtras().bugQuery ? D.queryExtras().bugQuery.name : ''], ['Generated', D.fmt(new Date().toISOString())], ['Filter', D.bugFilterLabel()],
+      ['Query', D.bugExportQuery() ? D.bugExportQuery().name : ''], ['Generated', D.fmt(new Date().toISOString())], ['Filter', D.bugFilterLabel()],
       ['Bugs in export', bugs.length], ['Bugs in query', all.length], ['Open', bugs.filter(D.bugIsOpen).length], ['', '']
     ].concat([['State', 'Count']]).concat(countBy(bugs, function (b) { return b.state; }, D.orderBugStates)).concat([['', ''], ['Severity', 'Count']]).concat(countBy(bugs, function (b) { return b.severity; }));
     var bytes = D.xlsxWorkbook([
@@ -2530,7 +2543,7 @@
   D.exportBugPdf = function (visible, charts) {
     var esc = D.xmlEsc, bugs = visible.map(function (v) { return v.bug; });
     var open = bugs.filter(D.bugIsOpen).length, resolved = bugs.filter(function (b) { return /^resolved$/i.test(b.state); }).length, closed = bugs.filter(function (b) { return /^(closed|done)$/i.test(b.state); }).length;
-    var query = D.queryExtras() && D.queryExtras().bugQuery;
+    var query = D.bugExportQuery();
     var rowsHtml = visible.map(function (v) {
       var b = v.bug;
       return '<tr><td class="n"><a href="' + esc(b.url) + '">' + esc(b.id) + '</a></td><td>' + esc(b.title) + '</td>'
@@ -2569,6 +2582,7 @@
     head.appendChild(h);
     if (extras && extras.bugQuery) {
       var src = D.el('a', 'small', 'Source query: ' + extras.bugQuery.name + ' ↗'); src.href = extras.bugQuery.org + '/' + encodeURIComponent(extras.bugQuery.project) + '/_queries/query/' + extras.bugQuery.queryId + '/'; src.target = '_blank'; src.rel = 'noopener'; head.appendChild(src);
+      if (extras.phase2BugQuery) { var p2src = D.el('a', 'small', 'Phase 2 source query ↗'); p2src.href = extras.phase2BugQuery.org + '/' + encodeURIComponent(extras.phase2BugQuery.project) + '/_queries/query/' + extras.phase2BugQuery.queryId + '/'; p2src.target = '_blank'; p2src.rel = 'noopener'; head.appendChild(p2src); }
     }
     var reload = D.el('button', 'primary', 'Reload bugs'); reload.addEventListener('click', function () { D.S.bugList = { status: 'loading', items: [] }; D.renderExtraView(); D.loadBugList().then(D.renderExtraView); }); head.appendChild(reload);
     // Title, sub-tabs and cards stay pinned under the top bar; only the content below scrolls.
