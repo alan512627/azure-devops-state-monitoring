@@ -4,11 +4,11 @@ Azure DevOps Rack Test Status Dashboard 提供 Tampermonkey userscript 與原生
 
 ## 目前版本
 
-- Dashboard：[C4143-DVScale-Dashboard.user.js](./C4143-DVScale-Dashboard.user.js)（固定安裝網址，腳本內版本 v1.18.5；本分支待合併 `main`）
+- Dashboard：[C4143-DVScale-Dashboard.user.js](./C4143-DVScale-Dashboard.user.js)（固定安裝網址，腳本內版本 v1.18.6；本分支待合併 `main`）
 
 Bug List 的 Phase 2 使用 Query `e3064688-38a0-4639-98fa-f944b149277a`，以 `C4143_Scale_Phase2` tag 區分；未帶此 tag 的 Bug 歸入 Phase 1，包含兩個 Query 回傳的 Closed Bug。總數按 Bug ID 去重；Query 未回傳的項目不會被推測補入。
 
-**Bug List → Phase 2 Case Review**：以這個 Query 全部狀態的 Bug 為範圍，找直接連到 Phase 2 Test Case 的項目，包含沒有 Phase 2 tag 的跨階段 Bug，不限建立日期。上方卡片為全體統計；按 Rack、ID、原始標題或風險篩選時，下方 Case 表和 Bug 表一起更新。要看目前仍 Failed 且只掛已結案 Bug 的 Case，選 `Failed · Closed only`。
+**Bug List → Phase 2 Case Review**：以這個 Query 全部狀態的 Bug 為範圍，找直接連到 Phase 2 Test Case 的項目，包含沒有 Phase 2 tag 的跨階段 Bug，不限建立日期。上方卡片為全體統計；下方依序呈現 ① 關聯 Bug 原始標題、狀態與 Rack／Case，② Closed Bug 的連結數、不重複 Case 與 Execute Outcome，③ 仍 Failed 且只掛 Closed Bug 的 Case，④ 第 ③ 區涉及的不重複 Closed Bug、主單及結案原因。未掛 Closed 的 Case 另列在最下方。各區依同一份 Case 篩選結果更新，不可跨區加總。按 `Reset` 可恢復全部。
 
 - 只標記 Execute 為 Failed 且掛有 Closed Bug 的 Case：紅色表示只掛 Closed，橘色表示還有 Resolved，黃色表示另有 Open。缺資料時看提示及 Check links，無法判定的 Outcome 為 Unknown。
 - 重複主單與直接掛在 Case 上的 Bug 分開計算。優先採用 Duplicate Of，另檢查明確指出主單 ID 的結案紀錄；只掛 Related 不代表重複。主單讀不到顯示 Unknown，Resolved 不算 Open。
