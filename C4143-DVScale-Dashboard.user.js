@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         C4143 DV-Scale Rack Test Status Dashboard
 // @namespace    local.ado.dvscale.dashboard
-// @version      1.19.0
+// @version      1.19.1
 // @description  Rack dashboard with Phase 2 Case Review: cross-phase Bug links, Failed Execute points on Closed Bugs and duplicate master status.
 // @homepageURL  https://github.com/alan512627/azure-devops-state-monitoring
 // @supportURL   https://github.com/alan512627/azure-devops-state-monitoring/issues
@@ -2773,6 +2773,22 @@
     while ((m = re.exec(text))) { var id = +(m[1] || m[2]); if (id !== +selfId && ids.indexOf(id) < 0) ids.push(id); }
     return ids;
   };
+  // Short description the tester wrote after a Bug ID ("Bug 4114007：0x2B PANIC_STACK_SWITCH Slot2／C7 。"), used when the
+  // Bug itself cannot be read.
+  D.discussionBugNotes = function (html) {
+    var text = String(html || '').replace(/<a\b[^>]*\/_workitems\/edit\/(\d+)[^>]*>[^<]*<\/a>/gi, ' [LINK:$1] ').replace(/<br\s*\/?>|<\/(?:p|div|li)>/gi, '\n').replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;|&#160;/gi, ' ').replace(/&quot;/g, '"').replace(/&gt;/g, '>').replace(/&lt;/g, '<').replace(/&amp;/g, '&');
+    var notes = {}, m, re = /\bbug\s*#?\s*(\d{6,8})\b\s*[：:—–-]*\s*([^\n。【]+)/gi;
+    while ((m = re.exec(text))) {
+      var raw = m[2].split('[LINK:')[0], isTitle = /^\s*\[C4143\]/i.test(raw);
+      var note = raw.replace(/^(\s*\[[^\]]{1,20}\]\s*)+/, '').replace(/\s+/g, ' ').trim().replace(/[\s：:;；,，]+$/, '');
+      if (note.length > 70) note = note.slice(0, 68).replace(/\s+\S*$/, '').replace(/[\s：:;；,，]+$/, '') + '…';
+      if (note.length < 3) continue;
+      if (!notes[m[1]] || (isTitle && !notes[m[1]].title)) notes[m[1]] = { text: note, title: isTitle };
+    }
+    Object.keys(notes).forEach(function (k) { notes[k] = notes[k].text; });
+    return notes;
+  };
   D.loadCaseSide = async function (list, base, api, review) {
     var caseIds = Object.keys(review.points).map(Number);
     review.cases = {}; review.links = {}; review.disc = {}; review.bugInfo = {};
@@ -2791,7 +2807,12 @@
     await D.mapLimit(failedIds, 4, async function (id) {
       try {
         var res = await D.apiFetch(api + 'workItems/' + id + '/comments?$top=200&api-version=7.1-preview.4'), ids = [];
-        (res.comments || []).forEach(function (c) { if (!c.isDeleted) D.discussionBugIds(c.text, id).forEach(function (b) { if (ids.indexOf(b) < 0) ids.push(b); }); });
+        (res.comments || []).forEach(function (c) {
+          if (c.isDeleted) return;
+          D.discussionBugIds(c.text, id).forEach(function (b) { if (ids.indexOf(b) < 0) ids.push(b); });
+          var notes = D.discussionBugNotes(c.text); review.discNotes = review.discNotes || {};
+          Object.keys(notes).forEach(function (b) { if (!review.discNotes[b]) review.discNotes[b] = notes[b]; });
+        });
         review.disc[id] = ids; ids.forEach(function (b) { targets.add(b); });
       } catch (error) { review.disc[id] = null; review.discFailed = (review.discFailed || 0) + 1; }
     });
@@ -2833,6 +2854,10 @@
     if (D.bugPhase(b) !== 'phase2') return 'Phase1';
     var c = audit.closures[b.id];
     return c && (c.ids.length || /^duplicate$/i.test(c.disposition || '')) ? 'Phase2' : 'Phase2 unique';
+  };
+  D.shortCaseTitle = function (title) {
+    var t = String(title || '').replace(/^\s*Test\s*&\s*verify\s+/i, '').replace(/\s+using\s+R-?SCM\s+command\b/i, ' (R-SCM)').replace(/\s+/g, ' ').trim();
+    return t.length > 48 ? t.slice(0, 46).replace(/\s+\S*$/, '') + '…' : t;
   };
   D.caseSideReport = function (audit) {
     var cases = Object.values(audit.cases || {}), bugsOf = {};
@@ -2886,7 +2911,8 @@
     function stateChip(st) { var s = D.el('span', 'rv-state', st || '—'); if (st) s.style.color = D.bugStateColor(st); return s; }
     function bugLine(b, tag, extra) {
       var line = D.el('div', 'rv-bug'); line.append(D.bugAnchor(b), ' ', tagChip(tag || D.reviewBugTag(b, audit)), ' ', stateChip(b.noAccess || b.missing ? '' : b.state), ' ');
-      line.appendChild(D.el('span', 'rv-title', b.noAccess || b.missing ? '(no access)' : b.title || ''));
+      var note = (audit.discNotes || {})[b.id];
+      line.appendChild(b.noAccess || b.missing ? D.el('span', 'rv-title rv-note', note ? note + ' (from Discussion)' : '(no access)') : D.el('span', 'rv-title', b.title || ''));
       if (extra) line.appendChild(D.el('span', 'rv-src', extra));
       return line;
     }
@@ -2895,7 +2921,9 @@
     function caseRefs(list) {
       var td = D.el('td', 'rv-refs');
       list.slice().sort(function (a, b) { return a.c.rack - b.c.rack || a.c.id - b.c.id; }).forEach(function (r) {
-        var p = D.el('span', 'review-pair', rl(r.c) + ' '); p.appendChild(D.caseAnchor(r.c)); p.appendChild(D.el('span', 'rv-src', ' ' + src(r))); p.appendChild(outcomeChip(r.c.outcome)); td.appendChild(p);
+        var p = D.el('div', 'review-pair rv-caseref', rl(r.c) + ' '); p.appendChild(D.caseAnchor(r.c));
+        p.appendChild(D.el('span', 'rv-ctitle', ' ' + D.shortCaseTitle(r.c.title))); p.lastChild.title = r.c.title || '';
+        p.appendChild(D.el('span', 'rv-src', ' ' + src(r))); p.appendChild(outcomeChip(r.c.outcome)); td.appendChild(p);
       });
       return td;
     }
@@ -3001,7 +3029,7 @@
     rack.addEventListener('change', filter); search.addEventListener('input', filter);
     draw(); return root;
   };
-  D.CSS += "\n.rv-cards .rv-card{cursor:pointer}.rv-card-sub{font-size:11px;color:#94a3b8;margin-top:4px;line-height:1.4}.rv-table td{vertical-align:top}.rv-table{width:100%;table-layout:auto}.rv-table td{overflow-wrap:anywhere}.rv-bug{margin:2px 0;white-space:normal;line-height:1.45}.rv-title{color:#cbd5e1}.rv-src{color:#7dd3fc;font-size:11px;margin-left:6px}.rv-tag{font-size:11px;font-weight:700;border-radius:4px;padding:0 4px}.rv-phase1{color:#fbbf24}.rv-phase1-no-access{color:#fb923c}.rv-phase2{color:#a78bfa}.rv-phase2-unique{color:#34d399}.rv-state{font-weight:700;font-size:12px}.rv-outcome{display:inline-block;min-width:18px;text-align:center;border-radius:4px;color:#0b1220;font-weight:800;font-size:11px;margin-left:4px;padding:0 3px}.rv-refs .review-pair{display:inline-block;margin:0 10px 2px 0;white-space:nowrap}";
+  D.CSS += "\n.rv-cards .rv-card{cursor:pointer}.rv-card-sub{font-size:11px;color:#94a3b8;margin-top:4px;line-height:1.4}.rv-table td{vertical-align:top}.rv-table{width:100%;table-layout:auto}.rv-table td{overflow-wrap:anywhere}.rv-bug{margin:2px 0;white-space:normal;line-height:1.45}.rv-title{color:#cbd5e1}.rv-src{color:#7dd3fc;font-size:11px;margin-left:6px}.rv-tag{font-size:11px;font-weight:700;border-radius:4px;padding:0 4px}.rv-phase1{color:#fbbf24}.rv-phase1-no-access{color:#fb923c}.rv-phase2{color:#a78bfa}.rv-phase2-unique{color:#34d399}.rv-state{font-weight:700;font-size:12px}.rv-outcome{display:inline-block;min-width:18px;text-align:center;border-radius:4px;color:#0b1220;font-weight:800;font-size:11px;margin-left:4px;padding:0 3px}.rv-refs .rv-caseref{display:block;margin:0 0 3px;white-space:normal}.rv-ctitle{color:#cbd5e1}.rv-note{font-style:italic;color:#fdba74}";
   D.CSS += "\n.bug-subtabs{flex-wrap:wrap}.case-review{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}.case-review .cards{margin:0;overflow:auto}.case-review .box{min-width:0}.review-scroll{overflow:auto;max-height:54vh}.review-scroll table{min-width:940px;width:100%;border-collapse:separate;border-spacing:0}.review-scroll th{position:sticky;top:0;background:#1b2a42;z-index:1}.review-scroll td{white-space:normal;overflow-wrap:anywhere;vertical-align:top;max-width:320px;line-height:1.5}.review-scroll td a{white-space:nowrap}.review-scroll td>div+div{margin-top:5px}.review-scroll tr[data-flag]:not([data-flag='']) td:first-child{border-left:3px solid currentColor;font-weight:700}.review-scroll tr[data-flag=only] td:first-child{color:#fda4af;background:#491e30}.review-scroll tr[data-flag=resolved] td:first-child{color:#fdba74;background:#422816}.review-scroll tr[data-flag=open] td:first-child,.review-scroll tr[data-flag=check] td:first-child{color:#fde68a;background:#3b321b}.review-note{color:#fcd58e;padding:8px 12px;background:#342916;border-radius:6px}.case-review .bug-toolbar>*{min-width:0;max-width:100%}";
   D.CSS += "\n.review-sections{display:grid;gap:16px;grid-template-columns:minmax(0,1fr)}.review-sections .box{margin:0}.review-lead{color:#c2d6ed;line-height:1.6;margin-bottom:10px}.review-breakdown{display:flex;gap:18px;flex-wrap:wrap;font-size:13px;margin-bottom:10px}.review-pair{white-space:nowrap;display:inline-block;margin-right:6px}.review-failed td:first-child{border-left:3px solid #fda4af;background:#491e30}.case-review>.bug-toolbar{margin:0}.review-sections [data-review=only]{border-color:#81465b}"
     + "\n@media(max-width:760px){body:has(.case-review) .dvdash-top,body:has(.case-review) .bug-sticky{position:static}.dvdash-top .phase-tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}.phase-tabs .phase-tab.portal-sep{margin:0}.case-review .bug-toolbar input{width:100%}.case-review .bug-toolbar select{flex:1}.case-review .cards .card{min-width:145px}}";
