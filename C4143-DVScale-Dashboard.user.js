@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         C4143 DV-Scale Rack Test Status Dashboard
 // @namespace    local.ado.dvscale.dashboard
-// @version      1.18.7
+// @version      1.19.0
 // @description  Rack dashboard with Phase 2 Case Review: cross-phase Bug links, Failed Execute points on Closed Bugs and duplicate master status.
 // @homepageURL  https://github.com/alan512627/azure-devops-state-monitoring
 // @supportURL   https://github.com/alan512627/azure-devops-state-monitoring/issues
@@ -2609,11 +2609,12 @@
       if (!Array.isArray(page.value)) throw new Error('No Test Point list');
       page.value.forEach(function (p) {
         var id = D.testPointCaseId(p), raw = D.testPointOutcome(p);
-        if (!id || p.isActive === false) return;
+        // isActive is false once a point has a completed result (Passed / Failed); it does not mean the point was removed.
+        if (!id) return;
         var rack = D.rackNumber({ title: (p.configuration || {}).name || '' });
         // Same mapping as the Phase tabs: anything that is not Passed / Failed / Blocked / Not Applicable (Unspecified, None,
         // In progress, not run …) counts as Active.
-        (points[id] = points[id] || []).push({ rack: rack, outcome: D.resultOutcomeKey(raw), raw: raw || 'Unspecified', date: D.testPointDate(p) || '' });
+        (points[id] = points[id] || []).push({ rack: rack, outcome: D.resultOutcomeKey(raw), raw: raw || 'Unspecified', date: D.testPointDate(p) || '', title: (p.testCaseReference || {}).name || '', suite: (p.testSuite || {}).name || '' });
       });
       token = next || page.continuationToken;
       if (token && tokens.has(token)) throw new Error('Repeated page');
@@ -2673,28 +2674,15 @@
   D.loadCaseReview = async function (list, suite) {
     var base = D.baseFor(), api = base + '/' + encodeURIComponent(D.CFG.project) + '/_apis/wit/';
     var review = list.audit = { status: 'loading', points: {}, closures: {}, masters: {} };
+    try { review.points = await D.reviewPoints(base, suite); } catch (error) { review.pointsFailed = true; }
     var closed = list.items.filter(function (b) { return b.review && b.review.cases.length && /^closed$/i.test(b.state); });
-    var pointsTask = D.reviewPoints(base, suite).then(function (points) { review.points = points; })
-      .catch(function () { review.pointsFailed = true; });
     await D.mapLimit(closed, 3, async function (b) {
       if (D.S.bugList === list) review.closures[b.id] = await D.reviewClosure(b, api + 'workItems/');
     });
-    var ids = new Set();
-    Object.values(review.closures).forEach(function (c) { c.ids.forEach(function (id) { ids.add(id); }); });
-    list.items.forEach(function (b) {
-      if (ids.delete(+b.id)) review.masters[b.id] = { id: b.id, title: b.title, state: b.state };
-    });
-    if (ids.size && D.S.bugList === list) {
-      // errorPolicy Omit returns null for IDs that are deleted or not readable; one bad ID must not drop the others.
-      var res = await D.safeBatch(base, Array.from(ids), { fields: ['System.Title', 'System.State', 'System.WorkItemType', 'System.TeamProject'] });
-      res.values.forEach(function (w) {
-        if (!w || !w.fields) return;
-        review.masters[w.id] = { id: w.id, title: w.fields['System.Title'], state: w.fields['System.State'], type: w.fields['System.WorkItemType'], project: w.fields['System.TeamProject'] };
-      });
-      ids.forEach(function (id) { if (!review.masters[id]) review.masters[id] = { id: id, missing: true }; });
-      if (res.errors.length) review.masterWarning = true;
-    }
-    await pointsTask;
+    if (D.S.bugList === list) await D.loadCaseSide(list, base, api, review);
+    var listById = {}; list.items.forEach(function (b) { listById[b.id] = b; });
+    Object.values(review.closures).forEach(function (c) { c.ids.forEach(function (id) { var b = listById[id]; if (b && !review.masters[id]) review.masters[id] = { id: b.id, title: b.title, state: b.state, tags: b.tags, type: 'Bug' }; }); });
+    if (D.S.bugList === list) await D.loadMasters(list, base, review);
     review.status = 'ok';
     review.at = new Date().toISOString();
   };
@@ -2711,6 +2699,18 @@
     if (audit.pointsFailed) return { outcome: 'Unknown', note: 'Execute could not be read', rack: 0 };
     if (all.length) return { outcome: 'Unknown', note: 'Test Points only on another Rack', rack: 0 };
     return { outcome: 'Unknown', note: k.phase ? k.phase + ' Case with no Test Point' : 'Case not in this Query or the Phase 2 Execute suite', rack: 0 };
+  };
+  // A Closed Bug closed as a duplicate is still tracked while its master (the unique Bug ID, in Phase 1 or Phase 2) is
+  // not Closed. 'tracked' = some master not Closed; 'closed' = no duplicate master, or every master Closed;
+  // 'unknown' = closed as Duplicate but the master could not be identified or read.
+  D.reviewClosedTracking = function (b, audit) {
+    var c = audit.closures[b.id];
+    if (!c) return 'unknown';
+    if (!c.ids.length) return c.incomplete || /^duplicate$/i.test(c.disposition || '') ? 'unknown' : 'closed';
+    var masters = c.ids.map(function (id) { return audit.masters[id] || {}; });
+    if (masters.some(function (m) { return m.state && !/^closed$/i.test(m.state); })) return 'tracked';
+    if (masters.some(function (m) { return !m.state; })) return 'unknown';
+    return 'closed';
   };
   D.caseReviewRows = function (list, index) {
     var audit = list.audit, rows = new Map(), missing = list.reviewMissing || 0, unreadable = 0;
@@ -2731,10 +2731,15 @@
     var cases = Array.from(rows.values());
     cases.forEach(function (r) {
       r.closed = r.bugs.filter(function (b) { return /^closed$/i.test(b.state); });
-      r.flag = '';
+      r.flag = ''; r.tracked = false;
       if (r.closed.length && r.outcome === 'Failed') {
+        var track = r.closed.map(function (b) { return D.reviewClosedTracking(b, audit); });
+        var realClosed = track.filter(function (t) { return t === 'closed'; }).length, unknownClosed = track.filter(function (t) { return t === 'unknown'; }).length;
+        if (!realClosed && !unknownClosed) { r.tracked = true; return; } // every Closed Bug is a duplicate of a master that is not Closed
+        var trackedByMaster = track.indexOf('tracked') >= 0;
         if (r.bugs.some(function (b) { return b.state && D.bugIsOpen(b); })) r.flag = 'open';
-        else if (missing || r.bugs.some(function (b) { return !b.state || !/^(closed|resolved)$/i.test(b.state); })) r.flag = 'check';
+        else if (missing || unknownClosed || r.bugs.some(function (b) { return !b.state || !/^(closed|resolved)$/i.test(b.state); })) r.flag = 'check';
+        else if (trackedByMaster) r.flag = 'open';
         else r.flag = r.closed.length === r.bugs.length ? 'only' : 'resolved';
       }
     });
@@ -2758,6 +2763,104 @@
     });
     return cell;
   };
+  // ---- Phase 2 Case Review (case side) -------------------------------------------------------------------------
+  // Reads every Case of the Phase 2 Execute suite: its latest outcome, its Child / Related Bug links and, for Failed
+  // Cases, the Bug IDs written in its Discussion (mention links "#id" rendered as links and "Bug 1234567"). Plain numbers
+  // (log paths, dates) and "#id" text ("Copied from #3684783") are not Bug IDs.
+  D.discussionBugIds = function (html, selfId) {
+    var text = String(html || '').replace(/<a\b[^>]*\/_workitems\/edit\/(\d+)[^>]*>/gi, ' [LINK:$1] ').replace(/<[^>]+>/g, ' ').replace(/&nbsp;|&#160;/gi, ' ');
+    var ids = [], m, re = /\[LINK:(\d{6,8})\]|\bbug\s*#?\s*(\d{6,8})\b/gi;
+    while ((m = re.exec(text))) { var id = +(m[1] || m[2]); if (id !== +selfId && ids.indexOf(id) < 0) ids.push(id); }
+    return ids;
+  };
+  D.loadCaseSide = async function (list, base, api, review) {
+    var caseIds = Object.keys(review.points).map(Number);
+    review.cases = {}; review.links = {}; review.disc = {}; review.bugInfo = {};
+    caseIds.forEach(function (id) {
+      var pts = review.points[id].slice().sort(function (a, b) { return String(b.date).localeCompare(String(a.date)); }), p = pts[0];
+      review.cases[id] = { id: id, title: p.title || '', rack: p.rack || 0, outcome: p.outcome, raw: p.raw, suite: p.suite || '' };
+    });
+    var rel = await D.safeBatch(base, caseIds, { '$expand': 'relations' }), targets = new Set();
+    rel.values.forEach(function (w) {
+      if (!w) return;
+      review.links[w.id] = (w.relations || []).filter(function (r) { return /Hierarchy-Forward|Related$/.test(r.rel); }).map(function (r) {
+        var id = D.relationWorkItemId(r); if (id) targets.add(+id); return { id: +id, rel: /Forward/.test(r.rel) ? 'Child' : 'Related' };
+      }).filter(function (l) { return l.id; });
+    });
+    var failedIds = caseIds.filter(function (id) { return review.cases[id].outcome === 'Failed'; });
+    await D.mapLimit(failedIds, 4, async function (id) {
+      try {
+        var res = await D.apiFetch(api + 'workItems/' + id + '/comments?$top=200&api-version=7.1-preview.4'), ids = [];
+        (res.comments || []).forEach(function (c) { if (!c.isDeleted) D.discussionBugIds(c.text, id).forEach(function (b) { if (ids.indexOf(b) < 0) ids.push(b); }); });
+        review.disc[id] = ids; ids.forEach(function (b) { targets.add(b); });
+      } catch (error) { review.disc[id] = null; review.discFailed = (review.discFailed || 0) + 1; }
+    });
+    var info = await D.safeBatch(base, Array.from(targets), { fields: ['System.WorkItemType', 'System.Title', 'System.State', 'System.Tags', 'System.Reason'] });
+    info.values.forEach(function (w) {
+      if (!w || !w.fields) return;
+      var f = w.fields;
+      review.bugInfo[w.id] = { id: w.id, type: f['System.WorkItemType'], title: f['System.Title'] || '', state: f['System.State'] || '', tags: f['System.Tags'] || '', reason: f['System.Reason'] || '' };
+    });
+    targets.forEach(function (id) { if (!review.bugInfo[id]) review.bugInfo[id] = { id: id, noAccess: true, title: '', state: '' }; });
+    // Closed Phase 2 Bugs referenced by Phase 2 Cases: find their duplicate master.
+    var listById = {}; list.items.forEach(function (b) { listById[b.id] = b; });
+    var closedP2 = Object.values(review.bugInfo).filter(function (b) { return b.type === 'Bug' && /^closed$/i.test(b.state) && D.bugPhase(b) === 'phase2' && !review.closures[b.id]; });
+    var needRel = closedP2.filter(function (b) { return !(listById[b.id] && listById[b.id].review); }).map(function (b) { return b.id; }), mastersOf = {};
+    if (needRel.length) (await D.safeBatch(base, needRel, { '$expand': 'relations' })).values.forEach(function (w) {
+      if (w) mastersOf[w.id] = (w.relations || []).filter(function (r) { return r.rel === 'System.LinkTypes.Duplicate-Reverse'; }).map(function (r) { return +D.relationWorkItemId(r); });
+    });
+    await D.mapLimit(closedP2, 3, async function (b) {
+      var src = listById[b.id] && listById[b.id].review ? listById[b.id] : { id: b.id, reason: b.reason, review: { masters: mastersOf[b.id] || [], disposition: '' } };
+      review.closures[b.id] = await D.reviewClosure(src, api + 'workItems/');
+    });
+  };
+  D.loadMasters = async function (list, base, review) {
+    var ids = new Set();
+    Object.values(review.closures).forEach(function (c) { c.ids.forEach(function (id) { if (!review.masters[id]) ids.add(id); }); });
+    if (!ids.size) return;
+    var res = await D.safeBatch(base, Array.from(ids), { fields: ['System.Title', 'System.State', 'System.WorkItemType', 'System.TeamProject', 'System.Tags'] });
+    res.values.forEach(function (w) {
+      if (!w || !w.fields) return;
+      review.masters[w.id] = { id: w.id, title: w.fields['System.Title'], state: w.fields['System.State'], type: w.fields['System.WorkItemType'], project: w.fields['System.TeamProject'], tags: w.fields['System.Tags'] || '' };
+    });
+    ids.forEach(function (id) { if (!review.masters[id]) review.masters[id] = { id: id, missing: true }; });
+    if (res.errors.length) review.masterWarning = true;
+  };
+  // Phase label of a Bug in the review: [Phase1], [Phase1 · No access] (unreadable; Phase 2 Bugs are readable),
+  // [Phase2] (closed as a duplicate of another Bug) or [Phase2 unique].
+  D.reviewBugTag = function (b, audit) {
+    if (!b || b.noAccess || b.missing) return 'Phase1 · No access';
+    if (D.bugPhase(b) !== 'phase2') return 'Phase1';
+    var c = audit.closures[b.id];
+    return c && (c.ids.length || /^duplicate$/i.test(c.disposition || '')) ? 'Phase2' : 'Phase2 unique';
+  };
+  D.caseSideReport = function (audit) {
+    var cases = Object.values(audit.cases || {}), bugsOf = {};
+    cases.forEach(function (c) {
+      var m = {};
+      (audit.links[c.id] || []).forEach(function (l) { var b = audit.bugInfo[l.id]; if (b && (b.type === 'Bug' || b.noAccess)) (m[l.id] = m[l.id] || { bug: b, link: '', disc: false }).link = l.rel; });
+      (audit.disc[c.id] || []).forEach(function (id) { var b = audit.bugInfo[id]; if (b && (b.type === 'Bug' || b.noAccess)) (m[id] = m[id] || { bug: b, link: '', disc: false }).disc = true; });
+      bugsOf[c.id] = Object.values(m).map(function (x) { x.tag = D.reviewBugTag(x.bug, audit); return x; }).sort(function (a, b) { return a.bug.id - b.bug.id; });
+    });
+    var isP1 = function (x) { return /^Phase1/.test(x.tag); };
+    var a = cases.filter(function (c) { return bugsOf[c.id].some(isP1); });
+    var failed = cases.filter(function (c) { return c.outcome === 'Failed'; });
+    var b = failed.filter(function (c) { var linked = bugsOf[c.id].filter(function (x) { return x.link; }).length, inDisc = bugsOf[c.id].filter(function (x) { return x.disc; }).length; c.linkedCount = linked; c.discCount = inDisc; return !linked || inDisc > linked; });
+    var dupBugs = {}, refCases = {};
+    cases.forEach(function (c) { bugsOf[c.id].forEach(function (x) {
+      (refCases[x.bug.id] = refCases[x.bug.id] || []).push({ c: c, link: x.link, disc: x.disc });
+      if (x.tag === 'Phase2' && /^closed$/i.test(x.bug.state)) dupBugs[x.bug.id] = x.bug;
+    }); });
+    var dups = Object.values(dupBugs).map(function (bug) {
+      var cl = audit.closures[bug.id] || { ids: [] }, masters = cl.ids.map(function (id) { return audit.masters[id] || { id: id }; });
+      return { bug: bug, closure: cl, masters: masters, cases: refCases[bug.id], allMastersClosed: masters.length > 0 && masters.every(function (m) { return /^closed$/i.test(m.state || ''); }) };
+    }).sort(function (x, y) { return Number(y.allMastersClosed) - Number(x.allMastersClosed) || x.bug.id - y.bug.id; });
+    var masterMap = {}; dups.forEach(function (d) { d.masters.forEach(function (m) { masterMap[m.id] = m; }); });
+    var closedP1 = {};
+    cases.forEach(function (c) { bugsOf[c.id].forEach(function (x) { if (x.tag === 'Phase1' && /^closed$/i.test(x.bug.state)) closedP1[x.bug.id] = x.bug; }); });
+    var e = Object.values(closedP1).map(function (bug) { return { bug: bug, cases: refCases[bug.id] }; }).sort(function (x, y) { return y.cases.length - x.cases.length || x.bug.id - y.bug.id; });
+    return { cases: cases, bugsOf: bugsOf, a: a, failed: failed, b: b, dups: dups, masters: Object.values(masterMap), e: e };
+  };
   D.caseReviewView = function (list, index, suite) {
     var root = D.el('div', 'case-review'), audit = list.audit;
     function notice(msg) { root.appendChild(D.el('div', 'review-note', msg)); return root; }
@@ -2770,199 +2873,135 @@
       audit = list.audit;
     }
     if (!audit || (D.S.mode === 'snapshot' && audit.status !== 'ok')) return notice('No completed review in this snapshot. Open the live review before exporting.');
-    if (audit.status === 'loading') return notice('Checking Phase 2 Execute outcomes and duplicate masters …');
-    if (audit.status !== 'ok') return notice('Review unavailable. Reload bugs to retry.');
-    var report = D.caseReviewRows(list, index), cases = report.cases, bugs = report.bugs;
-    if (report.missing) notice('Partial data · ' + report.missing + ' Bug or link records unavailable. Closed-only classification withheld.');
-    if (report.unreadable) notice(report.unreadable + ' linked work item(s) unavailable for classification. Counts reflect readable links only.');
-    if (audit.pointsFailed) notice('Execute unavailable · outcomes are unknown. Reload bugs to retry.');
-    if (audit.masterWarning) notice('Some duplicate masters could not be loaded. Unknown does not mean Closed.');
-    if (!cases.length) return notice('No verified Phase 2 links available for this review.');
-    var flags = { only: 'Closed only', resolved: 'Also resolved', open: 'Also open', check: 'Check links' };
-    var flagged = cases.filter(function (r) { return r.flag; }), unknown = cases.filter(function (r) { return r.outcome === 'Unknown'; });
-    var links = cases.reduce(function (n, r) { return n + r.bugs.length; }, 0);
-    var cards = D.el('div', 'cards'), closed = bugs.filter(function (b) { return /^closed$/i.test(b.state); });
-    var cross = function (b) { return D.bugPhase(b) === 'phase1'; };
-    [['Linked Bugs', bugs.length, '#60a5fa'], ['Cross-phase Bugs', bugs.filter(cross).length, '#c084fc'],
-      ['Closed Bugs', closed.length, '#2dd4bf'], ['Bug / Case links', links, '#38bdf8'], ['Unique Cases', cases.length, '#818cf8'],
-      ['Failed + Closed', unknown.length === cases.length ? '—' : flagged.length, '#f87171'],
-      ['Closed only · Failed', report.missing || unknown.length === cases.length ? '—' : flagged.filter(function (r) { return r.flag === 'only'; }).length, '#fb7185']]
-      .forEach(function (c) { cards.appendChild(D.card(c[0], c[1], c[2])); });
-    var execute = D.el('a', null, 'Phase 2 Execute ↗');
-    execute.href = D.CFG.org + '/' + encodeURIComponent(D.CFG.project) + '/_testPlans/execute?planId=' + suite.plan + '&suiteId=' + suite.suite;
-    execute.target = '_blank'; execute.rel = 'noopener';
-    var meta = D.el('div', 'small');
-    meta.append(execute, ' · ' + D.fmt(audit.at) + ' · All states in the Phase 2 source query, including Bugs without the Phase 2 tag. Direct links only. Unknown outcomes: ' + unknown.length);
-    root.append(cards, meta);
-    var riskColors = { only: '#fda4af', resolved: '#fdba74', open: '#fde68a', check: '#94a3b8' };
-    var bar = D.el('div', 'bug-toolbar'), choice = D.el('select'), rack = D.el('select'), search = D.el('input');
-    var state = D.S.reviewFilter || (D.S.reviewFilter = { scope: 'all', rack: '', search: '' });
-    function option(sel, key, label) { var o = D.el('option', null, label); o.value = key; sel.appendChild(o); }
-    choice.setAttribute('aria-label', 'Review scope'); rack.setAttribute('aria-label', 'Review rack');
-    option(choice, 'all', 'All linked Cases');
-    option(choice, 'flag', 'Failed + Closed Bug');
-    Object.keys(flags).forEach(function (k) { option(choice, k, 'Failed · ' + flags[k]); });
-    option(choice, 'cross', 'Cross-phase'); option(choice, 'unknown', 'Unknown outcome');
-    option(choice, 'masterOpen', 'Open duplicate master'); option(choice, 'masterUnknown', 'Unknown duplicate master');
-    option(rack, '', 'All racks');
-    for (var n = 1; n <= 5; n++) option(rack, String(n), 'Rack ' + n);
-    choice.value = state.scope; rack.value = state.rack;
-    search.type = 'search'; search.placeholder = 'Search Case, Bug or master ID / title'; search.value = state.search;
-    var count = D.el('span', 'small'), reset = D.el('button', null, 'Reset');
-    reset.onclick = function () { choice.value = 'all'; rack.value = search.value = ''; filter(); };
-    bar.append(choice, rack, search, reset, count);
-    var sections = D.el('div', 'review-sections');
-    root.append(bar, sections);
+    if (audit.status === 'loading') return notice('Reading Phase 2 Execute outcomes, Case links and Discussions, and duplicate masters …');
+    if (audit.status !== 'ok' || !audit.cases) return notice('Review unavailable. Reload bugs to retry.');
+    if (audit.pointsFailed) notice('Execute could not be read · outcomes are unknown. Reload bugs to retry.');
+    if (audit.discFailed) notice(audit.discFailed + ' Case Discussion(s) could not be read.');
+    if (audit.masterWarning) notice('Some duplicate masters could not be loaded.');
+    var R = D.caseSideReport(audit), state = D.S.reviewFilter2 || (D.S.reviewFilter2 = { rack: '', search: '' });
+    var RACKS = [1, 2, 3, 4, 5];
+    function rl(c) { return c.rack ? 'R' + c.rack : '—'; }
+    function outcomeChip(o) { var s = D.el('span', 'rv-outcome', o === 'Not Applicable' ? 'NA' : (o || '?').charAt(0)); s.style.background = D.outcomeColor ? D.outcomeColor(o) : '#64748b'; s.title = o; return s; }
+    function tagChip(tag) { return D.el('span', 'rv-tag rv-' + tag.replace(/[^a-z0-9]+/gi, '-').toLowerCase(), '[' + tag + ']'); }
+    function stateChip(st) { var s = D.el('span', 'rv-state', st || '—'); if (st) s.style.color = D.bugStateColor(st); return s; }
+    function bugLine(b, tag, extra) {
+      var line = D.el('div', 'rv-bug'); line.append(D.bugAnchor(b), ' ', tagChip(tag || D.reviewBugTag(b, audit)), ' ', stateChip(b.noAccess || b.missing ? '' : b.state), ' ');
+      line.appendChild(D.el('span', 'rv-title', b.noAccess || b.missing ? '(no access)' : b.title || ''));
+      if (extra) line.appendChild(D.el('span', 'rv-src', extra));
+      return line;
+    }
+    function caseCell(c) { var td = D.el('td', 'rv-case'); td.append(D.caseAnchor(c), ' ', D.el('span', 'rv-title', c.title)); return td; }
+    function src(x) { return [x.link ? 'Link' + (x.link === 'Child' ? ' (Child)' : '') : '', x.disc ? 'Discussion' : ''].filter(Boolean).join(' + '); }
+    function caseRefs(list) {
+      var td = D.el('td', 'rv-refs');
+      list.slice().sort(function (a, b) { return a.c.rack - b.c.rack || a.c.id - b.c.id; }).forEach(function (r) {
+        var p = D.el('span', 'review-pair', rl(r.c) + ' '); p.appendChild(D.caseAnchor(r.c)); p.appendChild(D.el('span', 'rv-src', ' ' + src(r))); p.appendChild(outcomeChip(r.c.outcome)); td.appendChild(p);
+      });
+      return td;
+    }
+    function keepCase(c) {
+      if (state.rack && String(c.rack) !== state.rack) return false;
+      var q = state.search.trim().toLowerCase().replace(/^#/, ''); if (!q) return true;
+      var hay = [c.id, c.title].concat((R.bugsOf[c.id] || []).map(function (x) { return x.bug.id + ' ' + x.bug.title; })).join(' ').toLowerCase();
+      return hay.indexOf(q) >= 0;
+    }
     function table(parent, names) {
-      var wrap = D.el('div', 'review-scroll'), t = D.el('table'), head = t.createTHead().insertRow();
+      var wrap = D.el('div', 'review-scroll'), t = D.el('table', 'rv-table'), head = t.createTHead().insertRow();
       names.forEach(function (name) { head.appendChild(D.el('th', null, name)); });
       wrap.appendChild(t); parent.appendChild(wrap); return t.createTBody();
     }
-    function section(id, title, note) {
-      var box = D.box(title); box.dataset.review = id;
-      box.appendChild(D.el('div', 'review-lead', note));
-      sections.appendChild(box);
-      return box;
-    }
-    function groupBugs(rows) {
-      var groups = new Map();
-      rows.forEach(function (r) {
-        r.bugs.forEach(function (b) {
-          if (!groups.has(b.id)) groups.set(b.id, { bug: b, cases: [] });
-          groups.get(b.id).cases.push(r);
-        });
-      });
-      return Array.from(groups.values()).sort(function (a, b) {
-        return Number(/^closed$/i.test(b.bug.state)) - Number(/^closed$/i.test(a.bug.state)) || a.bug.id - b.bug.id;
-      });
-    }
-    function tally(rows, key) {
-      var counts = new Map();
-      rows.forEach(function (r) { var name = key(r) || 'Unknown'; counts.set(name, (counts.get(name) || 0) + 1); });
-      return Array.from(counts, function (entry) { return entry.join(' '); }).join(' · ');
-    }
+    var sectionsEl = {};
+    function section(id, title, lead) { var box = D.box(title); box.dataset.review = id; box.appendChild(D.el('div', 'review-lead', lead)); sectionsEl[id] = box; return box; }
+    function tally(items, fn) { var m = {}; items.forEach(function (x) { var k = fn(x) || '—'; m[k] = (m[k] || 0) + 1; }); return Object.keys(m).map(function (k) { return k + ' ' + m[k]; }).join(' · '); }
+    // Cards
+    var aBugs = {}; R.a.forEach(function (c) { R.bugsOf[c.id].forEach(function (x) { if (/^Phase1/.test(x.tag)) aBugs[x.bug.id] = x; }); });
+    var bNoLink = R.b.filter(function (c) { return !c.linkedCount; }), bMore = R.b.filter(function (c) { return c.linkedCount; });
+    var bIds = {}; R.b.forEach(function (c) { R.bugsOf[c.id].forEach(function (x) { if (x.disc && !x.link) bIds[x.bug.id] = x; }); });
+    var mClosed = R.masters.filter(function (m) { return /^closed$/i.test(m.state || ''); }).length, mNA = R.masters.filter(function (m) { return !m.state; }).length;
+    var eCases = {}; R.e.forEach(function (x) { x.cases.forEach(function (r) { eCases[r.c.id] = 1; }); });
+    var cards = D.el('div', 'cards rv-cards');
+    [['a', 'A · Phase2 Cases still on Phase1 Bugs', R.a.length + ' Cases', Object.keys(aBugs).length + ' Phase1 Bugs · Cases ' + tally(R.a, function (c) { return c.outcome; }) + ' · Bugs ' + tally(Object.values(aBugs), function (x) { return x.bug.noAccess ? 'No access' : x.bug.state; }), '#c084fc'],
+     ['b', 'B · Failed without a Bug link', bNoLink.length + ' Cases', '+ ' + bMore.length + ' Cases with more Bugs in Discussion than links · Discussion-only Bugs ' + tally(Object.values(bIds), function (x) { return x.tag; }), '#f87171'],
+     ['c', 'C · Phase2 Bugs closed as duplicate', R.dups.length + ' Bugs', 'referenced by ' + Object.keys(R.dups.reduce(function (s, d) { d.cases.forEach(function (r) { s[r.c.id] = 1; }); return s; }, {})).length + ' Phase2 Cases', '#2dd4bf'],
+     ['c', 'D · Their master Bugs', R.masters.length + ' Bugs', 'Closed ' + mClosed + ' · Not closed ' + (R.masters.length - mClosed - mNA) + (mNA ? ' · No access ' + mNA : ''), '#38bdf8'],
+     ['e', 'E · Closed Phase1 Bugs still referenced', R.e.length + ' Bugs', Object.keys(eCases).length + ' Phase2 Cases (Link or Discussion)', '#fb7185']].forEach(function (c) {
+      var card = D.card(c[1], c[2], c[4]); card.appendChild(D.el('div', 'rv-card-sub', c[3])); card.classList.add('rv-card'); card.title = 'Show section';
+      card.addEventListener('click', function () { var t = sectionsEl[c[0]]; if (t) t.scrollIntoView({ behavior: 'smooth', block: 'start' }); });
+      cards.appendChild(card);
+    });
+    var execute = D.el('a', null, 'Phase 2 Execute ↗');
+    execute.href = D.CFG.org + '/' + encodeURIComponent(D.CFG.project) + '/_testPlans/execute?planId=' + suite.plan + '&suiteId=' + suite.suite; execute.target = '_blank'; execute.rel = 'noopener';
+    var meta = D.el('div', 'small'); meta.append(execute, ' · ' + D.fmt(audit.at) + ' · ' + R.cases.length + ' Phase 2 Cases (' + tally(R.cases, function (c) { return c.outcome; }) + ') · Bugs from Case links and from Bug IDs written in the Discussion of Failed Cases · [Phase1 · No access] = Bug not readable (Phase 2 Bugs are readable).');
+    root.append(cards, meta);
+    var bar = D.el('div', 'bug-toolbar'), rack = D.el('select'), search = D.el('input'), count = D.el('span', 'small');
+    [['', 'All racks']].concat(RACKS.map(function (n) { return [String(n), 'Rack ' + n]; })).forEach(function (o) { var op = D.el('option', null, o[1]); op.value = o[0]; rack.appendChild(op); });
+    rack.value = state.rack; search.type = 'search'; search.placeholder = 'Search Case or Bug ID / title'; search.value = state.search;
+    bar.append(rack, search, count); root.appendChild(bar);
+    var sections = D.el('div', 'review-sections'); root.appendChild(sections);
     function draw() {
-      sections.textContent = '';
-      var q = state.search.toLowerCase().trim(), scope = state.scope, selected = [];
-      cases.forEach(function (r) {
-        if (state.rack && String(r.rack) !== state.rack) return;
-        if (scope === 'flag' && !r.flag) return;
-        if (scope === 'cross' && !r.bugs.some(cross)) return;
-        if (scope === 'unknown' && r.outcome !== 'Unknown') return;
-        if (flags[scope] && r.flag !== scope) return;
-        if (scope === 'masterOpen' || scope === 'masterUnknown') {
-          if (!r.closed.some(function (bug) {
-            var c = audit.closures[bug.id];
-            if (!c.ids.length) return scope === 'masterUnknown' && (c.incomplete || /^duplicate$/i.test(c.disposition));
-            return c.ids.some(function (id) {
-              var master = audit.masters[id];
-              return scope === 'masterUnknown' ? !master || !master.state : master && master.state && D.bugIsOpen(master);
-            });
-          })) return;
-        }
-        var text = [r.id, r.title, r.outcome];
-        r.bugs.forEach(function (b) {
-          text.push(b.id, b.title, b.state);
-          var c = audit.closures[b.id];
-          if (c) c.ids.forEach(function (id) { text.push(id, (audit.masters[id] || {}).title); });
-        });
-        if (q && !text.join(' ').toLowerCase().includes(q.replace(/^#/, ''))) return;
-        selected.push(r);
+      sections.textContent = ''; sectionsEl = {};
+      // 01
+      var aRows = R.a.filter(keepCase).map(function (c) {
+        var p1 = R.bugsOf[c.id].filter(function (x) { return /^Phase1/.test(x.tag); }), closed = p1.some(function (x) { return /^closed$/i.test(x.bug.state); });
+        var note = c.outcome === 'Failed' ? (closed ? 'Failed + Phase1 Bug Closed' : 'Failed · Phase1 Bug still open') : c.outcome === 'Passed' ? 'Passed but still on a Phase1 Bug' : '';
+        return { c: c, p1: p1, note: note, hot: c.outcome === 'Failed' && closed };
+      }).sort(function (x, y) { return Number(y.hot) - Number(x.hot) || Number(y.c.outcome === 'Failed') - Number(x.c.outcome === 'Failed') || x.c.rack - y.c.rack || x.c.id - y.c.id; });
+      var s1 = section('a', '01 · Phase2 Cases still on Phase1 Bugs', aRows.length + ' Cases · outcome ' + tally(aRows.map(function (r) { return r.c; }), function (c) { return c.outcome; }) + ' · Failed + Phase1 Bug Closed first');
+      var t1 = table(s1, ['Rack', 'Case', 'Outcome', 'Phase1 Bugs (state · Link / Discussion)', 'Note']);
+      aRows.forEach(function (r) {
+        var tr = t1.insertRow(); if (r.hot) tr.className = 'review-failed';
+        tr.insertCell().textContent = rl(r.c); tr.appendChild(caseCell(r.c));
+        tr.insertCell().appendChild(outcomeChip(r.c.outcome));
+        var bc = tr.insertCell(); r.p1.forEach(function (x) { bc.appendChild(bugLine(x.bug, x.tag, src(x))); });
+        tr.insertCell().textContent = r.note;
       });
-      var groups = groupBugs(selected), withClosed = selected.filter(function (r) { return r.closed.length; });
-      var closedGroups = groups.filter(function (g) { return /^closed$/i.test(g.bug.state); });
-      var only = withClosed.filter(function (r) { return r.flag === 'only'; }), focus = groupBugs(only);
-      count.textContent = selected.length + ' Cases · ' + groups.length + ' Bugs';
-      if (!groups.length) { sections.appendChild(D.el('div', 'empty', 'No matching links.')); return; }
-
-      function bugTable(parent, entries) {
-        if (!entries.length) return;
-        var body = table(parent, ['Bug', 'State', 'Original title', 'Phase 2 Cases · Rack / ID', 'Duplicate master / disposition']);
-        entries.forEach(function (g) {
-          var b = g.bug, tr = body.insertRow();
-          tr.insertCell().append(D.bugAnchor(b), cross(b) ? ' · Cross-phase' : '');
-          var status = tr.insertCell(); status.textContent = b.state; status.style.color = D.bugStateColor(b.state);
-          if (g.cases.some(function (r) { return r.flag; }) && /^closed$/i.test(b.state)) tr.className = 'review-failed';
-          tr.insertCell().textContent = b.title;
-          var linked = tr.insertCell();
-          g.cases.forEach(function (r) {
-            var pair = D.el('span', 'review-pair', r.rack ? 'R' + r.rack + ' ' : '');
-            pair.append(D.caseAnchor(r)); linked.append(pair, ' ');
-          });
-          tr.appendChild(D.reviewMasterCell(b, audit));
-        });
-      }
-      var first = section('linked', '01 · Bugs linked to Phase 2 Test Cases',
-        groups.length + ' Bugs · ' + tally(groups, function (g) { return g.bug.state; }) + '  |  '
-        + groups.filter(function (g) { return cross(g.bug); }).length + ' cross-phase · '
-        + selected.reduce(function (n, r) { return n + r.bugs.length; }, 0) + ' links · ' + selected.length + ' unique Cases');
-      bugTable(first, groups);
-
-      var second = section('closed', '02 · Closed Bugs — Execute outcomes',
-        closedGroups.length + ' Closed Bugs · ' + withClosed.reduce(function (n, r) { return n + r.closed.length; }, 0)
-        + ' links · ' + withClosed.length + ' unique Cases' + (withClosed.length ? '  |  ' + tally(withClosed, function (r) { return r.outcome; }) : ''));
-      var breakdown = D.el('div', 'review-breakdown');
-      Object.keys(flags).forEach(function (key) {
-        var n = withClosed.filter(function (r) { return r.flag === key; }).length;
-        if (!n) return;
-        var label = D.el('strong', null, 'Failed · ' + flags[key] + ' ' + n);
-        label.style.color = riskColors[key]; breakdown.appendChild(label);
+      sections.appendChild(s1);
+      // 02
+      var bRows = R.b.filter(keepCase).sort(function (x, y) { return Number(!!x.linkedCount) - Number(!!y.linkedCount) || x.rack - y.rack || x.id - y.id; });
+      var s2 = section('b', '02 · Failed Cases: Bugs in the Discussion that are not linked', bNoLink.filter(keepCase).length + ' Failed Cases without a Bug link · ' + bMore.filter(keepCase).length + ' with more Bugs in the Discussion than links (the Discussion is used)');
+      var t2 = table(s2, ['Rack', 'Case', 'Linked Bugs', 'Bugs written in the Discussion only', 'Note']);
+      bRows.forEach(function (c) {
+        var tr = t2.insertRow(); if (!c.linkedCount) tr.className = 'review-failed';
+        tr.insertCell().textContent = rl(c); tr.appendChild(caseCell(c));
+        var lc = tr.insertCell(); R.bugsOf[c.id].filter(function (x) { return x.link; }).forEach(function (x) { lc.appendChild(bugLine(x.bug, x.tag)); }); if (!c.linkedCount) lc.textContent = 'None';
+        var dc = tr.insertCell(), only = R.bugsOf[c.id].filter(function (x) { return x.disc && !x.link; }); only.forEach(function (x) { dc.appendChild(bugLine(x.bug, x.tag)); });
+        if (!only.length) dc.textContent = audit.disc[c.id] === null ? 'Discussion not readable' : 'No Bug ID in the Discussion';
+        tr.insertCell().textContent = !c.linkedCount ? 'No Bug link' : 'Discussion ' + c.discCount + ' > links ' + c.linkedCount;
       });
-      if (breakdown.childNodes.length) second.appendChild(breakdown);
-      function caseTable(parent, entries) {
-        if (!entries.length) return;
-        var body = table(parent, ['Review', 'Rack', 'Case · original title', 'Outcome', 'Direct Bugs · state', 'Duplicate master / disposition']);
-        entries.forEach(function (r) {
-          var tr = body.insertRow(); tr.dataset.flag = r.flag;
-          tr.insertCell().textContent = flags[r.flag] || '—';
-          tr.insertCell().textContent = r.rack || '—';
-          tr.insertCell().append(D.caseAnchor(r), ' ', r.title);
-          var outcome = tr.insertCell(); outcome.textContent = r.outcome; outcome.style.color = D.OUTCOME_COLORS[r.outcome] || '#94a3b8';
-          if (r.outcomeNote) { outcome.title = r.outcomeNote; if (r.outcome === 'Unknown') outcome.appendChild(D.el('div', 'small', r.outcomeNote)); }
-          var direct = tr.insertCell(), masters = tr.insertCell();
-          r.bugs.forEach(function (b) {
-            var line = D.el('div'); line.append(D.bugAnchor(b), ' ' + b.state + (cross(b) ? ' · Cross-phase' : '')); direct.appendChild(line);
-            if (audit.closures[b.id]) {
-              var info = D.reviewMasterCell(b, audit);
-              var item = D.el('div'); if (r.closed.length > 1) item.append('#' + b.id + ' → ');
-              item.append(...info.childNodes); masters.appendChild(item);
-            }
-          });
-        });
-      }
-      caseTable(second, withClosed);
-
-      var unavailable = report.missing || audit.pointsFailed || (withClosed.length && withClosed.every(function (r) { return r.outcome === 'Unknown'; }));
-      var third = section('only', '03 · Failed Cases with only Closed Bugs', unavailable
-        ? 'Cannot verify Closed-only cases with the available links and outcomes.'
-        : only.length + ' Failed Cases · ' + focus.length + ' distinct Closed Bugs · No other direct Bug in this query');
-      caseTable(third, only);
-
-      var masterIds = new Set(), unresolved = 0;
-      focus.forEach(function (g) {
-        var closure = audit.closures[g.bug.id];
-        closure.ids.forEach(function (id) { masterIds.add(id); });
-        if (!closure.ids.length && (closure.incomplete || /^duplicate$/i.test(closure.disposition))) unresolved++;
+      sections.appendChild(s2);
+      // 03
+      var dRows = R.dups.filter(function (d) { return d.cases.some(function (r) { return keepCase(r.c); }) || (state.search && (d.bug.id + ' ' + d.bug.title + ' ' + d.masters.map(function (m) { return m.id + ' ' + (m.title || ''); }).join(' ')).toLowerCase().indexOf(state.search.toLowerCase().replace(/^#/, '')) >= 0); });
+      var s3 = section('c', '03 · Phase2 Bugs closed as duplicate → the Bug they duplicate', dRows.length + ' Phase2 Bugs · masters ' + tally(R.masters, function (m) { return m.state ? (/^closed$/i.test(m.state) ? 'Closed' : 'Not closed') : 'No access'; }) + ' · highlighted when the master is also Closed');
+      var t3 = table(s3, ['Phase2 Bug (Closed)', 'Duplicate of (master)', 'Phase2 Cases still on it']);
+      dRows.forEach(function (d) {
+        var tr = t3.insertRow(); if (d.allMastersClosed) tr.className = 'review-failed';
+        tr.insertCell().appendChild(bugLine(d.bug, 'Phase2'));
+        var mc = tr.insertCell();
+        d.masters.forEach(function (m) { mc.appendChild(bugLine(m, m.missing ? 'Phase1 · No access' : D.bugPhase(m) === 'phase2' ? 'Phase2' : 'Phase1', d.closure.source ? 'via ' + d.closure.source : '')); });
+        if (!d.masters.length) mc.textContent = d.closure.incomplete ? 'History unavailable' : 'Duplicate · master ID not found';
+        tr.appendChild(caseRefs(d.cases.filter(function (r) { return keepCase(r.c); })));
       });
-      var masters = Array.from(masterIds, function (id) { return audit.masters[id]; });
-      var confirmedOpen = masters.filter(function (m) { return m && m.state && D.bugIsOpen(m); }).length;
-      var fourth = section('masters', '04 · Duplicate masters for the Closed Bugs in section 03', unavailable
-        ? 'Waiting for verified Closed-only cases.'
-        : focus.length + ' Closed Bugs · ' + confirmedOpen + ' confirmed Open masters'
-          + (masters.length ? '  |  Duplicate masters (' + masters.length + '): ' + tally(masters, function (m) { return m && m.state; }) : '')
-          + (unresolved ? ' · ' + unresolved + ' unverified references' : ''));
-      bugTable(fourth, focus);
-      var rest = selected.filter(function (r) { return !r.closed.length; });
-      if (rest.length) caseTable(section('other', 'Other linked Cases', rest.length + ' Cases without a direct Closed Bug in this query'), rest);
-      sections.querySelectorAll('tbody').forEach(function (tbody) {
-        var headings = tbody.parentNode.tHead.rows[0].cells;
-        for (var row of tbody.rows) for (var cell of row.cells) cell.dataset.label = headings[cell.cellIndex].textContent;
+      sections.appendChild(s3);
+      // 04
+      var eRows = R.e.filter(function (x) { return x.cases.some(function (r) { return keepCase(r.c); }); });
+      var s4 = section('e', '04 · Closed Phase1 Bugs still linked or written on Phase2 Cases', eRows.length + ' Closed Phase1 Bugs · ' + Object.keys(eCases).length + ' Phase2 Cases');
+      var t4 = table(s4, ['Phase1 Bug (Closed)', 'Linked on', 'Written in the Discussion of']);
+      eRows.forEach(function (x) {
+        var tr = t4.insertRow(); tr.className = 'review-failed';
+        tr.insertCell().appendChild(bugLine(x.bug, 'Phase1'));
+        var vis = x.cases.filter(function (r) { return keepCase(r.c); });
+        tr.appendChild(caseRefs(vis.filter(function (r) { return r.link; }).map(function (r) { return { c: r.c, link: r.link, disc: false }; })));
+        tr.appendChild(caseRefs(vis.filter(function (r) { return r.disc; }).map(function (r) { return { c: r.c, link: '', disc: true }; })));
       });
+      sections.appendChild(s4);
+      count.textContent = R.cases.filter(keepCase).length + ' Cases shown';
+      sections.querySelectorAll('tbody').forEach(function (tbody) { var h = tbody.parentNode.tHead.rows[0].cells; for (var row of tbody.rows) for (var cell of row.cells) cell.dataset.label = h[cell.cellIndex].textContent; });
     }
-    function filter() { state.scope = choice.value; state.rack = rack.value; state.search = search.value; draw(); }
-    search.addEventListener('input', filter); choice.addEventListener('change', filter); rack.addEventListener('change', filter);
+    function filter() { state.rack = rack.value; state.search = search.value; draw(); }
+    rack.addEventListener('change', filter); search.addEventListener('input', filter);
     draw(); return root;
   };
+  D.CSS += "\n.rv-cards .rv-card{cursor:pointer}.rv-card-sub{font-size:11px;color:#94a3b8;margin-top:4px;line-height:1.4}.rv-table td{vertical-align:top}.rv-table{width:100%;table-layout:auto}.rv-table td{overflow-wrap:anywhere}.rv-bug{margin:2px 0;white-space:normal;line-height:1.45}.rv-title{color:#cbd5e1}.rv-src{color:#7dd3fc;font-size:11px;margin-left:6px}.rv-tag{font-size:11px;font-weight:700;border-radius:4px;padding:0 4px}.rv-phase1{color:#fbbf24}.rv-phase1-no-access{color:#fb923c}.rv-phase2{color:#a78bfa}.rv-phase2-unique{color:#34d399}.rv-state{font-weight:700;font-size:12px}.rv-outcome{display:inline-block;min-width:18px;text-align:center;border-radius:4px;color:#0b1220;font-weight:800;font-size:11px;margin-left:4px;padding:0 3px}.rv-refs .review-pair{display:inline-block;margin:0 10px 2px 0;white-space:nowrap}";
   D.CSS += "\n.bug-subtabs{flex-wrap:wrap}.case-review{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}.case-review .cards{margin:0;overflow:auto}.case-review .box{min-width:0}.review-scroll{overflow:auto;max-height:54vh}.review-scroll table{min-width:940px;width:100%;border-collapse:separate;border-spacing:0}.review-scroll th{position:sticky;top:0;background:#1b2a42;z-index:1}.review-scroll td{white-space:normal;overflow-wrap:anywhere;vertical-align:top;max-width:320px;line-height:1.5}.review-scroll td a{white-space:nowrap}.review-scroll td>div+div{margin-top:5px}.review-scroll tr[data-flag]:not([data-flag='']) td:first-child{border-left:3px solid currentColor;font-weight:700}.review-scroll tr[data-flag=only] td:first-child{color:#fda4af;background:#491e30}.review-scroll tr[data-flag=resolved] td:first-child{color:#fdba74;background:#422816}.review-scroll tr[data-flag=open] td:first-child,.review-scroll tr[data-flag=check] td:first-child{color:#fde68a;background:#3b321b}.review-note{color:#fcd58e;padding:8px 12px;background:#342916;border-radius:6px}.case-review .bug-toolbar>*{min-width:0;max-width:100%}";
   D.CSS += "\n.review-sections{display:grid;gap:16px;grid-template-columns:minmax(0,1fr)}.review-sections .box{margin:0}.review-lead{color:#c2d6ed;line-height:1.6;margin-bottom:10px}.review-breakdown{display:flex;gap:18px;flex-wrap:wrap;font-size:13px;margin-bottom:10px}.review-pair{white-space:nowrap;display:inline-block;margin-right:6px}.review-failed td:first-child{border-left:3px solid #fda4af;background:#491e30}.case-review>.bug-toolbar{margin:0}.review-sections [data-review=only]{border-color:#81465b}"
     + "\n@media(max-width:760px){body:has(.case-review) .dvdash-top,body:has(.case-review) .bug-sticky{position:static}.dvdash-top .phase-tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}.phase-tabs .phase-tab.portal-sep{margin:0}.case-review .bug-toolbar input{width:100%}.case-review .bug-toolbar select{flex:1}.case-review .cards .card{min-width:145px}}";
