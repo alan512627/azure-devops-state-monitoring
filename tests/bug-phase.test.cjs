@@ -22,8 +22,9 @@ const queried = [
   { id: 13, state: 'Active', tags: 'C4143_Scale_Phase2', bugQuerySources: { phase1Source: true, phase2Source: true } }
 ];
 const querySplit = D.bugPhaseSummary(queried);
-assert.deepStrictEqual(querySplit.phase1.map(b => b.id), [10, 12]);
-assert.deepStrictEqual(querySplit.phase2.map(b => b.id), [11, 12, 13]);
-assert.equal(querySplit.phase2.filter(b => b.state === 'Closed').length, 2);
+assert.deepStrictEqual(querySplit.phase1.map(b => b.id), [10, 11, 12]);
+assert.deepStrictEqual(querySplit.phase2.map(b => b.id), [13]);
+const closedPhase2 = { id: 14, state: 'Closed', tags: 'C4143_Scale_Phase2', bugQuerySources: { phase2Source: true } };
+assert.equal(D.bugPhaseSummary([closedPhase2]).phase2[0].id, 14);
 assert(source.includes("queryId: 'e3064688-38a0-4639-98fa-f944b149277a'"));
 console.log('PASS: dedicated Phase 2 query membership includes Closed, handles overlap, and preserves old snapshots');

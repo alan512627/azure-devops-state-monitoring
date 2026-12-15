@@ -2352,7 +2352,7 @@
           severity: f['Microsoft.VSTS.Common.Severity'] || '', priority: f['Microsoft.VSTS.Common.Priority'] != null ? String(f['Microsoft.VSTS.Common.Priority']) : '',
           url: cfg.org.replace(/\/+$/, '') + '/' + encodeURIComponent(cfg.project) + '/_workitems/edit/' + w.id
         };
-      }).filter(function (item) { return (!item.type || /bug/i.test(item.type)) && (item.bugQuerySources.phase2Source || (item.bugQuerySources.phase1Source && D.bugPhase(item) === 'phase1')); });
+      }).filter(function (item) { return (!item.type || /bug/i.test(item.type)) && (D.bugPhase(item) === 'phase1' ? (item.bugQuerySources.phase1Source || item.bugQuerySources.phase2Source) : item.bugQuerySources.phase2Source); });
       // Each Bug's own links: Parent (Hierarchy-Reverse), Child (Hierarchy-Forward) and Related, to Test Cases only.
       try {
         var relPages = await D.mapLimit(batches, 3, function (batch) {
@@ -2473,8 +2473,8 @@
     var res = { phase1: [], phase2: [] };
     (items || []).forEach(function (b) {
       if (!b.bugQuerySources) { res[D.bugPhase(b)].push(b); return; }
-      if (b.bugQuerySources.phase1Source && D.bugPhase(b) === 'phase1') res.phase1.push(b);
-      if (b.bugQuerySources.phase2Source) res.phase2.push(b);
+      if (D.bugPhase(b) === 'phase1' && (b.bugQuerySources.phase1Source || b.bugQuerySources.phase2Source)) res.phase1.push(b);
+      if (D.bugPhase(b) === 'phase2' && b.bugQuerySources.phase2Source) res.phase2.push(b);
     });
     return res;
   };
@@ -2484,7 +2484,7 @@
     [D.card('TOTAL BUGS', all.length, '#fb923c'), D.card('PHASE 1 BUGS', split.phase1.length, '#38bdf8'), D.card('PHASE 2 BUGS', split.phase2.length, '#c084fc'),
       D.card('PHASE 1 OPEN', split.phase1.filter(D.bugIsOpen).length, '#f87171'), D.card('PHASE 2 OPEN', split.phase2.filter(D.bugIsOpen).length, '#f87171')].forEach(function (c) { cards.appendChild(c); });
     wrap.appendChild(cards);
-    wrap.appendChild(D.el('div', 'small fb-note', 'Phase 1 uses the original Bug query excluding Phase 2 tagged Bugs; Phase 2 uses its dedicated Bug query, including Closed when returned. Total counts unique Bug IDs across both queries.'));
+    wrap.appendChild(D.el('div', 'small fb-note', 'Phase 2: Bugs tagged ' + D.BUG_PHASE2_TAG + ' from the new query. Phase 1: Bugs without this tag from either query. Closed Bugs returned by either query are included; total counts unique Bug IDs.'));
     var states = D.orderBugStates(Object.keys(all.reduce(function (m, b) { m[b.state || 'Unknown'] = 1; return m; }, {})));
     var sevs = Object.keys(all.reduce(function (m, b) { m[b.severity || 'Not set'] = 1; return m; }, {})).sort();
     var rows = [['Bugs', function (l) { return l.length; }, 'bold'], ['Open', function (l) { return l.filter(D.bugIsOpen).length; }],
